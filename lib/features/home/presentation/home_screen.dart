@@ -3,7 +3,10 @@ import 'package:material_ui/material_ui.dart';
 import '../../../theme/app_theme.dart';
 
 class HomeScreen extends StatelessWidget {
-  const HomeScreen({super.key});
+  const HomeScreen({super.key, this.onCreateRace, this.onOpenArchive});
+
+  final ValueChanged<BuildContext>? onCreateRace;
+  final ValueChanged<BuildContext>? onOpenArchive;
 
   @override
   Widget build(BuildContext context) {
@@ -41,7 +44,12 @@ class HomeScreen extends StatelessWidget {
                             ?.copyWith(color: Colors.black54),
                       ),
                       SizedBox(height: isCompact ? 24 : 32),
-                      _NewRaceCard(isCompact: isCompact),
+                      _NewRaceCard(
+                        isCompact: isCompact,
+                        onCreateRace: onCreateRace == null
+                            ? null
+                            : () => onCreateRace!(context),
+                      ),
                       SizedBox(height: isCompact ? 32 : 40),
                       Text(
                         'I tuoi strumenti',
@@ -51,7 +59,12 @@ class HomeScreen extends StatelessWidget {
                         ),
                       ),
                       const SizedBox(height: 16),
-                      _SectionsGrid(width: constraints.maxWidth),
+                      _SectionsGrid(
+                        width: constraints.maxWidth,
+                        onOpenArchive: onOpenArchive == null
+                            ? null
+                            : () => onOpenArchive!(context),
+                      ),
                     ],
                   ),
                 ),
@@ -106,9 +119,10 @@ class _BrandHeader extends StatelessWidget {
 }
 
 class _NewRaceCard extends StatelessWidget {
-  const _NewRaceCard({required this.isCompact});
+  const _NewRaceCard({required this.isCompact, required this.onCreateRace});
 
   final bool isCompact;
+  final VoidCallback? onCreateRace;
 
   @override
   Widget build(BuildContext context) {
@@ -176,33 +190,36 @@ class _NewRaceCard extends StatelessWidget {
                 ),
               ),
               const SizedBox(height: 24),
-              DecoratedBox(
-                decoration: BoxDecoration(
-                  color: AppTheme.orange,
+              Material(
+                color: AppTheme.orange,
+                borderRadius: BorderRadius.circular(12),
+                child: InkWell(
+                  onTap: onCreateRace,
                   borderRadius: BorderRadius.circular(12),
-                ),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 18,
-                    vertical: 13,
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(
-                        'Inizia',
-                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                          color: Colors.white,
-                          fontWeight: FontWeight.w700,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 18,
+                      vertical: 13,
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          'Inizia',
+                          style: Theme.of(context).textTheme.labelLarge
+                              ?.copyWith(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w700,
+                              ),
                         ),
-                      ),
-                      const SizedBox(width: 10),
-                      const Icon(
-                        Icons.arrow_forward_rounded,
-                        color: Colors.white,
-                        size: 19,
-                      ),
-                    ],
+                        const SizedBox(width: 10),
+                        const Icon(
+                          Icons.arrow_forward_rounded,
+                          color: Colors.white,
+                          size: 19,
+                        ),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -215,9 +232,10 @@ class _NewRaceCard extends StatelessWidget {
 }
 
 class _SectionsGrid extends StatelessWidget {
-  const _SectionsGrid({required this.width});
+  const _SectionsGrid({required this.width, required this.onOpenArchive});
 
   final double width;
+  final VoidCallback? onOpenArchive;
 
   @override
   Widget build(BuildContext context) {
@@ -234,8 +252,8 @@ class _SectionsGrid extends StatelessWidget {
       childAspectRatio: columns == 1 ? 2.5 : 1.65,
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
-      children: const [
-        _SectionCard(
+      children: [
+        const _SectionCard(
           icon: Icons.groups_2_outlined,
           title: 'Gestione atleti',
           description: 'Consulta e organizza gli atleti.',
@@ -244,8 +262,9 @@ class _SectionsGrid extends StatelessWidget {
           icon: Icons.emoji_events_outlined,
           title: 'Archivio gare',
           description: 'Ritrova le gare passate.',
+          onTap: onOpenArchive,
         ),
-        _SectionCard(
+        const _SectionCard(
           icon: Icons.settings_outlined,
           title: 'Impostazioni',
           description: 'Personalizza la tua esperienza.',
@@ -260,45 +279,54 @@ class _SectionCard extends StatelessWidget {
     required this.icon,
     required this.title,
     required this.description,
+    this.onTap,
   });
 
   final IconData icon;
   final String title;
   final String description;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.all(20),
-      decoration: BoxDecoration(
-        color: Colors.white,
+    return Material(
+      color: Colors.white,
+      borderRadius: BorderRadius.circular(18),
+      child: InkWell(
+        onTap: onTap,
         borderRadius: BorderRadius.circular(18),
-        border: Border.all(color: const Color(0xFFE9E9E6)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-        children: [
-          Icon(icon, color: AppTheme.orange, size: 27),
-          Column(
+        child: Container(
+          padding: const EdgeInsets.all(20),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(18),
+            border: Border.all(color: const Color(0xFFE9E9E6)),
+          ),
+          child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                title,
-                style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                  color: AppTheme.charcoal,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                description,
-                style: Theme.of(context).textTheme.bodySmall
-                    ?.copyWith(color: Colors.black54),
+              Icon(icon, color: AppTheme.orange, size: 27),
+              Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    title,
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      color: AppTheme.charcoal,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    description,
+                    style: Theme.of(context).textTheme.bodySmall
+                        ?.copyWith(color: Colors.black54),
+                  ),
+                ],
               ),
             ],
           ),
-        ],
+        ),
       ),
     );
   }
