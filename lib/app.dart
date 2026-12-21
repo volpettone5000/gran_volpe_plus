@@ -1,15 +1,25 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'features/athletes/domain/athlete_repository.dart';
+import 'features/athletes/presentation/athlete_directory_screen.dart';
 import 'features/home/presentation/home_screen.dart';
 import 'features/races/domain/race_repository.dart';
+import 'features/races/domain/race_participation_repository.dart';
 import 'features/races/presentation/race_archive_screen.dart';
 import 'features/races/presentation/race_configuration_screen.dart';
 import 'theme/app_theme.dart';
 
 class GranVolpePlusApp extends StatelessWidget {
-  const GranVolpePlusApp({super.key, required this.raceRepository});
+  const GranVolpePlusApp({
+    super.key,
+    required this.raceRepository,
+    required this.athleteRepository,
+    required this.participationRepository,
+  });
 
   final RaceRepository raceRepository;
+  final AthleteRepository athleteRepository;
+  final RaceParticipationRepository participationRepository;
 
   @override
   Widget build(BuildContext context) {
@@ -20,15 +30,30 @@ class GranVolpePlusApp extends StatelessWidget {
         onCreateRace: (context) {
           Navigator.of(context).push(
             MaterialPageRoute<void>(
-              builder: (_) =>
-                  RaceConfigurationScreen(repository: raceRepository),
+              builder: (_) => RaceConfigurationScreen(
+                repository: raceRepository,
+                athleteRepository: athleteRepository,
+                participationRepository: participationRepository,
+              ),
             ),
           );
         },
         onOpenArchive: (context) {
           Navigator.of(context).push(
             MaterialPageRoute<void>(
-              builder: (_) => RaceArchiveScreen(repository: raceRepository),
+              builder: (_) => RaceArchiveScreen(
+                repository: raceRepository,
+                athleteRepository: athleteRepository,
+                participationRepository: participationRepository,
+              ),
+            ),
+          );
+        },
+        onOpenAthletes: (context) {
+          Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) =>
+                  AthleteDirectoryScreen(repository: athleteRepository),
             ),
           );
         },

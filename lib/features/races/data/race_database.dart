@@ -1,9 +1,11 @@
+import 'dart:convert';
+
 import 'package:path/path.dart' as path;
 import 'package:sqflite/sqflite.dart';
 
 class RaceDatabase {
   static const databaseName = 'gran_volpe_plus.db';
-  static const schemaVersion = 1;
+  static const schemaVersion = 3;
 
   Future<Database> open({String? databasePath}) async {
     final resolvedPath =
@@ -11,14 +13,183 @@ class RaceDatabase {
     return openDatabase(
       resolvedPath,
       version: schemaVersion,
-      onConfigure: (database) async {
-        await database.execute('PRAGMA foreign_keys = ON');
-      },
+      onConfigure: _configure,
       onCreate: _createSchema,
+      onUpgrade: _upgradeSchema,
+      onOpen: _verifyForeignKeys,
+    );
+  }
+
+  Future<void> _configure(Database database) async {
+    final currentVersion =
+        Sqflite.firstIntValue(await database.rawQuery('PRAGMA user_version')) ??
+        0;
+    await database.execute(
+      currentVersion == 1
+          ? 'PRAGMA foreign_keys = OFF'
+          : 'PRAGMA foreign_keys = ON',
     );
   }
 
   Future<void> _createSchema(Database database, int version) async {
+    await _createRaceTable(database);
+    await _createAthleteTable(database);
+    await _createParticipationTable(database, 'race_athletes');
+    await _createPassagesTable(database, 'race_passages', 'race_athletes');
+    await _createIndexes(database);
+  }
+
+  Future<void> _upgradeSchema(
+    Database database,
+    int oldVersion,
+    int newVersion,
+  ) async {
+    if (oldVersion < 2) {
+      await _migrateV1ToV2(database);
+    }
+    if (oldVersion < 3) {
+      await _migrateV2ToV3(database);
+    }
+  }
+
+  Future<void> _migrateV2ToV3(Database database) async {
+    await database.execute('''
+      ALTER TABLE athletes ADD COLUMN birth_year INTEGER
+        CHECK (birth_year IS NULL OR birth_year BETWEEN 1000 AND 9999)
+    ''');
+    await database.execute('ALTER TABLE athletes ADD COLUMN team TEXT');
+  }
+
+  Future<void> _migrateV1ToV2(Database database) async {
+    final racesBefore = await _snapshot(database, 'races', const [
+      'id',
+      'name',
+      'race_date',
+      'type',
+      'distance_km',
+      'mode',
+      'duration_hours',
+      'capture_mode',
+      'status',
+      'created_at',
+    ]);
+    final athletesBefore = await _snapshot(database, 'athletes', const [
+      'id',
+      'first_name',
+      'last_name',
+      'created_at',
+    ]);
+    final participantsBefore = await _snapshot(
+      database,
+      'race_athletes',
+      const ['id', 'race_id', 'athlete_id', 'bib_number', 'assigned_at'],
+    );
+    final passagesBefore = await _snapshot(database, 'race_passages', const [
+      'id',
+      'race_athlete_id',
+      'passage_number',
+      'recorded_at',
+    ]);
+
+    await database.execute('ALTER TABLE athletes ADD COLUMN archived_at TEXT');
+    await _createParticipationTable(database, 'race_athletes_v2');
+    await _createPassagesTable(
+      database,
+      'race_passages_v2',
+      'race_athletes_v2',
+    );
+    await database.execute('''
+      INSERT INTO race_athletes_v2 (
+        id, race_id, athlete_id, bib_number, assigned_at, status
+      )
+      SELECT id, race_id, athlete_id, bib_number, assigned_at, 'registered'
+      FROM race_athletes
+    ''');
+    await database.execute('''
+      INSERT INTO race_passages_v2 (
+        id, race_athlete_id, passage_number, recorded_at
+      )
+      SELECT id, race_athlete_id, passage_number, recorded_at
+      FROM race_passages
+    ''');
+
+    await _verifySnapshot(database, 'races', const [
+      'id',
+      'name',
+      'race_date',
+      'type',
+      'distance_km',
+      'mode',
+      'duration_hours',
+      'capture_mode',
+      'status',
+      'created_at',
+    ], racesBefore);
+    await _verifySnapshot(database, 'athletes', const [
+      'id',
+      'first_name',
+      'last_name',
+      'created_at',
+    ], athletesBefore);
+    await _verifySnapshot(database, 'race_athletes_v2', const [
+      'id',
+      'race_id',
+      'athlete_id',
+      'bib_number',
+      'assigned_at',
+    ], participantsBefore);
+    await _verifySnapshot(database, 'race_passages_v2', const [
+      'id',
+      'race_athlete_id',
+      'passage_number',
+      'recorded_at',
+    ], passagesBefore);
+
+    await database.execute('DROP TABLE race_passages');
+    await database.execute('DROP TABLE race_athletes');
+    await database.execute(
+      'ALTER TABLE race_athletes_v2 RENAME TO race_athletes',
+    );
+    await database.execute(
+      'ALTER TABLE race_passages_v2 RENAME TO race_passages',
+    );
+    await _createIndexes(database);
+  }
+
+  Future<String> _snapshot(
+    Database database,
+    String table,
+    List<String> columns,
+  ) async {
+    final rows = await database.query(table, columns: columns, orderBy: 'id');
+    return jsonEncode(
+      rows.map((row) => columns.map((column) => row[column]).toList()).toList(),
+    );
+  }
+
+  Future<void> _verifySnapshot(
+    Database database,
+    String table,
+    List<String> columns,
+    String expected,
+  ) async {
+    final actual = await _snapshot(database, table, columns);
+    if (actual != expected) {
+      throw StateError('SQLite migration changed existing rows in $table.');
+    }
+  }
+
+  Future<void> _verifyForeignKeys(Database database) async {
+    await database.execute('PRAGMA foreign_keys = ON');
+    final violations = await database.rawQuery('PRAGMA foreign_key_check');
+    if (violations.isNotEmpty) {
+      throw StateError(
+        'SQLite foreign key validation failed: ${jsonEncode(violations)}',
+      );
+    }
+  }
+
+  Future<void> _createRaceTable(Database database) async {
     await database.execute('''
       CREATE TABLE races (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -45,40 +216,76 @@ class RaceDatabase {
         )
       )
     ''');
+  }
+
+  Future<void> _createAthleteTable(Database database) async {
     await database.execute('''
       CREATE TABLE athletes (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         first_name TEXT NOT NULL,
         last_name TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        archived_at TEXT,
+        birth_year INTEGER
+          CHECK (birth_year IS NULL OR birth_year BETWEEN 1000 AND 9999),
+        team TEXT
       )
     ''');
+  }
+
+  Future<void> _createParticipationTable(
+    Database database,
+    String tableName,
+  ) async {
     await database.execute('''
-      CREATE TABLE race_athletes (
+      CREATE TABLE $tableName (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         race_id INTEGER NOT NULL REFERENCES races(id) ON DELETE CASCADE,
         athlete_id INTEGER NOT NULL REFERENCES athletes(id) ON DELETE RESTRICT,
         bib_number TEXT NOT NULL,
         assigned_at TEXT NOT NULL,
-        UNIQUE (race_id, athlete_id),
-        UNIQUE (race_id, bib_number)
+        status TEXT NOT NULL DEFAULT 'registered'
+          CHECK (status IN ('registered', 'withdrawn'))
       )
     ''');
+  }
+
+  Future<void> _createPassagesTable(
+    Database database,
+    String tableName,
+    String participantTable,
+  ) async {
     await database.execute('''
-      CREATE TABLE race_passages (
+      CREATE TABLE $tableName (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         race_athlete_id INTEGER NOT NULL
-          REFERENCES race_athletes(id) ON DELETE CASCADE,
+          REFERENCES $participantTable(id) ON DELETE CASCADE,
         passage_number INTEGER NOT NULL CHECK (passage_number > 0),
         recorded_at TEXT NOT NULL,
         UNIQUE (race_athlete_id, passage_number)
       )
+    ''');
+  }
+
+  Future<void> _createIndexes(Database database) async {
+    await database.execute('''
+      CREATE UNIQUE INDEX race_athletes_active_athlete_uq
+      ON race_athletes(race_id, athlete_id)
+      WHERE status = 'registered'
+    ''');
+    await database.execute('''
+      CREATE UNIQUE INDEX race_athletes_active_bib_uq
+      ON race_athletes(race_id, bib_number)
+      WHERE status = 'registered'
     ''');
     await database.execute(
       'CREATE INDEX race_athletes_athlete_id ON race_athletes(athlete_id)',
     );
     await database.execute(
       'CREATE INDEX race_passages_recorded_at ON race_passages(recorded_at)',
+    );
+    await database.execute(
+      'CREATE INDEX athletes_name ON athletes(last_name, first_name)',
     );
   }
 }

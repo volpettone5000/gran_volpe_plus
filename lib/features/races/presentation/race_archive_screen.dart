@@ -1,15 +1,24 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../../theme/app_theme.dart';
+import '../../athletes/domain/athlete_repository.dart';
 import '../application/race_archive_controller.dart';
 import '../domain/race.dart';
+import '../domain/race_participation_repository.dart';
 import '../domain/race_repository.dart';
 import 'race_dashboard_screen.dart';
 
 class RaceArchiveScreen extends StatefulWidget {
-  const RaceArchiveScreen({super.key, required this.repository});
+  const RaceArchiveScreen({
+    super.key,
+    required this.repository,
+    required this.athleteRepository,
+    required this.participationRepository,
+  });
 
   final RaceRepository repository;
+  final AthleteRepository athleteRepository;
+  final RaceParticipationRepository participationRepository;
 
   @override
   State<RaceArchiveScreen> createState() => _RaceArchiveScreenState();
@@ -77,6 +86,8 @@ class _RaceArchiveScreenState extends State<RaceArchiveScreen> {
                     MaterialPageRoute<void>(
                       builder: (_) => RaceDashboardScreen(
                         repository: widget.repository,
+                        athleteRepository: widget.athleteRepository,
+                        participationRepository: widget.participationRepository,
                         race: race,
                       ),
                     ),

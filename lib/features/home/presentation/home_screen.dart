@@ -3,10 +3,16 @@ import 'package:material_ui/material_ui.dart';
 import '../../../theme/app_theme.dart';
 
 class HomeScreen extends StatelessWidget {
-  const HomeScreen({super.key, this.onCreateRace, this.onOpenArchive});
+  const HomeScreen({
+    super.key,
+    this.onCreateRace,
+    this.onOpenArchive,
+    this.onOpenAthletes,
+  });
 
   final ValueChanged<BuildContext>? onCreateRace;
   final ValueChanged<BuildContext>? onOpenArchive;
+  final ValueChanged<BuildContext>? onOpenAthletes;
 
   @override
   Widget build(BuildContext context) {
@@ -64,6 +70,9 @@ class HomeScreen extends StatelessWidget {
                         onOpenArchive: onOpenArchive == null
                             ? null
                             : () => onOpenArchive!(context),
+                        onOpenAthletes: onOpenAthletes == null
+                            ? null
+                            : () => onOpenAthletes!(context),
                       ),
                     ],
                   ),
@@ -232,10 +241,15 @@ class _NewRaceCard extends StatelessWidget {
 }
 
 class _SectionsGrid extends StatelessWidget {
-  const _SectionsGrid({required this.width, required this.onOpenArchive});
+  const _SectionsGrid({
+    required this.width,
+    required this.onOpenArchive,
+    required this.onOpenAthletes,
+  });
 
   final double width;
   final VoidCallback? onOpenArchive;
+  final VoidCallback? onOpenAthletes;
 
   @override
   Widget build(BuildContext context) {
@@ -253,10 +267,11 @@ class _SectionsGrid extends StatelessWidget {
       shrinkWrap: true,
       physics: const NeverScrollableScrollPhysics(),
       children: [
-        const _SectionCard(
+        _SectionCard(
           icon: Icons.groups_2_outlined,
           title: 'Gestione atleti',
           description: 'Consulta e organizza gli atleti.',
+          onTap: onOpenAthletes,
         ),
         _SectionCard(
           icon: Icons.emoji_events_outlined,

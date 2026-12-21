@@ -1,16 +1,25 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../../../theme/app_theme.dart';
+import '../../athletes/domain/athlete_repository.dart';
 import '../application/race_creation_controller.dart';
 import '../application/race_configuration_controller.dart';
 import '../domain/race_configuration.dart';
+import '../domain/race_participation_repository.dart';
 import '../domain/race_repository.dart';
 import 'race_dashboard_screen.dart';
 
 class RaceConfigurationScreen extends StatefulWidget {
-  const RaceConfigurationScreen({super.key, required this.repository});
+  const RaceConfigurationScreen({
+    super.key,
+    required this.repository,
+    required this.athleteRepository,
+    required this.participationRepository,
+  });
 
   final RaceRepository repository;
+  final AthleteRepository athleteRepository;
+  final RaceParticipationRepository participationRepository;
 
   @override
   State<RaceConfigurationScreen> createState() =>
@@ -63,8 +72,12 @@ class _RaceConfigurationScreenState extends State<RaceConfigurationScreen> {
       }
       await Navigator.of(context).pushReplacement(
         MaterialPageRoute<void>(
-          builder: (_) =>
-              RaceDashboardScreen(repository: widget.repository, race: race),
+          builder: (_) => RaceDashboardScreen(
+            repository: widget.repository,
+            athleteRepository: widget.athleteRepository,
+            participationRepository: widget.participationRepository,
+            race: race,
+          ),
         ),
       );
     } catch (error) {
@@ -179,8 +192,7 @@ class _RaceConfigurationScreenState extends State<RaceConfigurationScreen> {
                                   TextFormField(
                                     decoration: InputDecoration(
                                       labelText:
-                                          _controller.type ==
-                                              RaceType.singleLap
+                                          _controller.type == RaceType.singleLap
                                           ? 'Lunghezza del percorso (km) *'
                                           : 'Lunghezza del singolo giro (km) *',
                                       hintText:
