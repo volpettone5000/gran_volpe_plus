@@ -1,0 +1,293 @@
+import 'dart:async';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:openssl3/evp.dart' as evp;
+
+import 'local_https_transport_contract.dart';
+import 'openssl_tls_identity.dart';
+
+const _maximumMessageBytes = 1024 * 1024;
+const _bodyTooLargeStatus = HttpStatus.requestEntityTooLarge;
+
+Future<LocalHttpsServer> bindLocalHttps({
+  required String ipv4Address,
+  required LocalRequestAuthorizer authorizer,
+  required LocalRequestHandler handler,
+}) async {
+  final address = InternetAddress.tryParse(ipv4Address);
+  if (address == null ||
+      address.type != InternetAddressType.IPv4 ||
+      address.address == InternetAddress.anyIPv4.address) {
+    throw ArgumentError.value(
+      ipv4Address,
+      'ipv4Address',
+      'A specific IPv4 address must be selected.',
+    );
+  }
+
+  final identity = generateOpenSslTlsIdentity(address);
+  final context = SecurityContext(withTrustedRoots: false);
+  try {
+    context
+      ..useCertificateChainBytes(identity.certificatePem)
+      ..usePrivateKeyBytes(identity.privateKeyPem);
+  } finally {
+    identity.clearPrivateKey();
+  }
+
+  final server = await HttpServer.bindSecure(address, 0, context);
+  if (server.address.address != address.address) {
+    await server.close(force: true);
+    throw StateError('HTTPS listener bound to an unexpected interface.');
+  }
+
+  return _IoLocalHttpsServer(
+    server: server,
+    authorizer: authorizer,
+    handler: handler,
+    fingerprint: identity.fingerprintSha256,
+    sanIps: _extractSanIps(identity.subjectAltNameText),
+  );
+}
+
+LocalHttpsClient connectLocalHttps({
+  required String ipv4Address,
+  required int port,
+  required String certificateSha256,
+}) {
+  final address = InternetAddress.tryParse(ipv4Address);
+  if (address == null ||
+      address.type != InternetAddressType.IPv4 ||
+      address.address == InternetAddress.anyIPv4.address) {
+    throw ArgumentError.value(
+      ipv4Address,
+      'ipv4Address',
+      'A specific IPv4 address is required.',
+    );
+  }
+  if (port < 1 || port > 65535) {
+    throw RangeError.range(port, 1, 65535, 'port');
+  }
+  final expectedFingerprint = _parseFingerprint(certificateSha256);
+
+  final client = HttpClient(context: SecurityContext(withTrustedRoots: false))
+    ..badCertificateCallback = (certificate, host, actualPort) {
+      if (host != address.address || actualPort != port) return false;
+      return _constantTimeEquals(
+        Uint8List.fromList(evp.Digest.sha256.hash(certificate.der)),
+        expectedFingerprint,
+      );
+    };
+  return _IoLocalHttpsClient(
+    client: client,
+    address: address.address,
+    port: port,
+  );
+}
+
+class _IoLocalHttpsServer implements LocalHttpsServer {
+  _IoLocalHttpsServer({
+    required this.server,
+    required this.authorizer,
+    required this.handler,
+    required this.fingerprint,
+    required this.sanIps,
+  }) {
+    _requests = server.listen((request) {
+      unawaited(_handleRequest(request));
+    });
+  }
+
+  final HttpServer server;
+  final LocalRequestAuthorizer authorizer;
+  final LocalRequestHandler handler;
+  final String fingerprint;
+  final List<String> sanIps;
+  late final StreamSubscription<HttpRequest> _requests;
+  bool _closed = false;
+
+  @override
+  String get bindAddress => server.address.address;
+
+  @override
+  int get port => server.port;
+
+  @override
+  String get certificateSha256 => fingerprint;
+
+  @override
+  List<String> get certificateSanIps => List.unmodifiable(sanIps);
+
+  Future<void> _handleRequest(HttpRequest request) async {
+    var responseStarted = false;
+    try {
+      final authorization = request.headers.value(
+        HttpHeaders.authorizationHeader,
+      );
+      if (!await authorizer(authorization)) {
+        responseStarted = true;
+        request.response.statusCode = HttpStatus.unauthorized;
+        await request.response.close();
+        return;
+      }
+      final body = await _readBounded(request);
+      if (body == null) {
+        responseStarted = true;
+        request.response.statusCode = _bodyTooLargeStatus;
+        await request.response.close();
+        return;
+      }
+      final headers = <String, String>{};
+      request.headers.forEach((name, values) {
+        if (name.toLowerCase() != HttpHeaders.authorizationHeader) {
+          headers[name] = values.join(',');
+        }
+      });
+      final response = await handler(
+        LocalTransportRequest(
+          method: request.method,
+          path: request.uri.path,
+          headers: headers,
+          body: body,
+        ),
+      );
+      if (response.body.length > _maximumMessageBytes) {
+        responseStarted = true;
+        request.response
+          ..statusCode = HttpStatus.internalServerError
+          ..headers.contentType = ContentType.text;
+        request.response.write('Response too large.');
+        await request.response.close();
+        return;
+      }
+      responseStarted = true;
+      request.response.statusCode = response.statusCode;
+      response.headers.forEach(request.response.headers.set);
+      request.response.add(response.body);
+      await request.response.close();
+    } on Exception {
+      if (!responseStarted) {
+        request.response
+          ..statusCode = HttpStatus.internalServerError
+          ..headers.contentType = ContentType.text;
+        request.response.write('Request failed.');
+        await request.response.close();
+      } else {
+        await request.response.close();
+      }
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    if (_closed) return;
+    _closed = true;
+    await _requests.cancel();
+    await server.close(force: true);
+  }
+}
+
+class _IoLocalHttpsClient implements LocalHttpsClient {
+  _IoLocalHttpsClient({
+    required this.client,
+    required this.address,
+    required this.port,
+  });
+
+  final HttpClient client;
+  final String address;
+  final int port;
+  bool _closed = false;
+
+  @override
+  Future<LocalTransportResponse> send({
+    required String method,
+    required String path,
+    Map<String, String> headers = const {},
+    List<int> body = const [],
+  }) async {
+    if (_closed) throw StateError('HTTPS client is closed.');
+    if (!path.startsWith('/') || path.startsWith('//')) {
+      throw ArgumentError.value(path, 'path', 'An absolute path is required.');
+    }
+    if (body.length > _maximumMessageBytes) {
+      throw ArgumentError.value(
+        body.length,
+        'body',
+        'Request body is too large.',
+      );
+    }
+
+    final request = await client.openUrl(
+      method,
+      Uri(scheme: 'https', host: address, port: port, path: path),
+    );
+    headers.forEach(request.headers.set);
+    request.add(body);
+    final response = await request.close();
+    final responseBody = await _readBounded(response);
+    if (responseBody == null) {
+      throw const FormatException('HTTPS response body is too large.');
+    }
+    final responseHeaders = <String, String>{};
+    response.headers.forEach((name, values) {
+      responseHeaders[name] = values.join(',');
+    });
+    return LocalTransportResponse(
+      statusCode: response.statusCode,
+      headers: responseHeaders,
+      body: responseBody,
+    );
+  }
+
+  @override
+  void close() {
+    if (_closed) return;
+    _closed = true;
+    client.close(force: true);
+  }
+}
+
+Future<List<int>?> _readBounded(Stream<List<int>> stream) async {
+  final bytes = BytesBuilder(copy: false);
+  var total = 0;
+  await for (final chunk in stream) {
+    total += chunk.length;
+    if (total > _maximumMessageBytes) return null;
+    bytes.add(chunk);
+  }
+  return bytes.takeBytes();
+}
+
+Uint8List _parseFingerprint(String fingerprint) {
+  final normalized = fingerprint.replaceAll(':', '').toLowerCase();
+  if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(normalized)) {
+    throw ArgumentError.value(
+      fingerprint,
+      'certificateSha256',
+      'Expected a SHA-256 certificate fingerprint.',
+    );
+  }
+  return Uint8List.fromList(
+    List<int>.generate(
+      32,
+      (index) =>
+          int.parse(normalized.substring(index * 2, index * 2 + 2), radix: 16),
+    ),
+  );
+}
+
+List<String> _extractSanIps(String sanText) {
+  final matches = RegExp(r'IP Address:([0-9.]+)').allMatches(sanText);
+  return matches.map((match) => match.group(1)!).toList(growable: false);
+}
+
+bool _constantTimeEquals(List<int> left, List<int> right) {
+  if (left.length != right.length) return false;
+  var difference = 0;
+  for (var index = 0; index < left.length; index++) {
+    difference |= left[index] ^ right[index];
+  }
+  return difference == 0;
+}
