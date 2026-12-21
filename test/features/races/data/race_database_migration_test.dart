@@ -91,8 +91,9 @@ void main() {
       expect(participation['status'], 'registered');
       expect(passages.map((row) => row['id']), [41, 42]);
       expect(passages.map((row) => row['race_athlete_id']), [31, 31]);
+      expect(passages.map((row) => row['source']), ['manual', 'manual']);
       expect(foreignKeyViolations, isEmpty);
-      expect(schemaVersion.single['user_version'], 3);
+      expect(schemaVersion.single['user_version'], 5);
       expect(foreignKeysEnabled.single['foreign_keys'], 1);
 
       await migrated.update(
@@ -173,23 +174,28 @@ void main() {
       expect(athlete['birth_year'], isNull);
       expect(athlete['team'], isNull);
       expect((await migrated.query('race_athletes')).single['id'], 13);
+      expect((await migrated.query('race_passages')), isEmpty);
       expect(await migrated.rawQuery('PRAGMA foreign_key_check'), isEmpty);
       expect(
         (await migrated.rawQuery('PRAGMA user_version')).single['user_version'],
-        3,
+        5,
       );
 
       await migrated.close();
       await directory.delete(recursive: true);
     },
   );
+  _registerV3MigrationTest();
+  _registerV4MigrationTest();
 }
 
 Future<void> _createV2Schema(Database database, int version) async {
   await database.execute('''
     CREATE TABLE races (
       id INTEGER PRIMARY KEY,
-      name TEXT NOT NULL
+      name TEXT NOT NULL,
+      status TEXT,
+      created_at TEXT
     )
   ''');
   await database.execute('''
@@ -211,6 +217,221 @@ Future<void> _createV2Schema(Database database, int version) async {
       status TEXT NOT NULL DEFAULT 'registered'
     )
   ''');
+  await database.execute('''
+    CREATE TABLE race_passages (
+      id INTEGER PRIMARY KEY,
+      race_athlete_id INTEGER NOT NULL
+        REFERENCES race_athletes(id) ON DELETE CASCADE,
+      passage_number INTEGER NOT NULL,
+      recorded_at TEXT NOT NULL,
+      UNIQUE (race_athlete_id, passage_number)
+    )
+  ''');
+}
+
+void _registerV3MigrationTest() {
+  test(
+    'v3 migration preserves legacy passages and creates audit storage',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'race_migration_v3_',
+      );
+      final databasePath = path.join(directory.path, 'legacy_v3.db');
+      final v3 = await databaseFactory.openDatabase(
+        databasePath,
+        options: OpenDatabaseOptions(
+          version: 3,
+          onConfigure: (database) async {
+            await database.execute('PRAGMA foreign_keys = ON');
+          },
+          onCreate: _createV3Schema,
+        ),
+      );
+      await v3.insert('races', {
+        'id': 12,
+        'name': 'Circuito v3',
+        'status': 'running',
+        'created_at': '2026-06-01T10:00:00.000Z',
+      });
+      await v3.insert('athletes', {
+        'id': 14,
+        'first_name': 'Luca',
+        'last_name': 'Neri',
+        'created_at': '2026-06-02T10:00:00.000Z',
+      });
+      await v3.insert('race_athletes', {
+        'id': 15,
+        'race_id': 12,
+        'athlete_id': 14,
+        'bib_number': '007',
+        'assigned_at': '2026-06-03T10:00:00.000Z',
+        'status': 'registered',
+      });
+      await v3.insert('race_passages', {
+        'id': 19,
+        'race_athlete_id': 15,
+        'passage_number': 1,
+        'recorded_at': '2026-06-03T10:15:00.123Z',
+      });
+      await v3.close();
+
+      final migrated = await RaceDatabase().open(databasePath: databasePath);
+      final race = (await migrated.query('races')).single;
+      final athlete = (await migrated.query('athletes')).single;
+      final passage = (await migrated.query('race_passages')).single;
+      final tables = await migrated.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'table'",
+      );
+      expect(race['status'], 'running');
+      expect(race['started_at'], isNull);
+      expect(race['finished_at'], isNull);
+      expect(athlete['id'], 14);
+      expect(passage['id'], 19);
+      expect(passage['race_athlete_id'], 15);
+      expect(passage['passage_number'], 1);
+      expect(passage['recorded_at'], '2026-06-03T10:15:00.123Z');
+      expect(passage['source'], 'manual');
+      expect(passage['corrected_recorded_at'], isNull);
+      expect(passage['cancelled_at'], isNull);
+      expect(
+        tables.map((row) => row['name']),
+        contains('race_passage_corrections'),
+      );
+      expect(await migrated.rawQuery('PRAGMA foreign_key_check'), isEmpty);
+      expect(
+        (await migrated.rawQuery('PRAGMA user_version')).single['user_version'],
+        5,
+      );
+
+      await migrated.close();
+      await directory.delete(recursive: true);
+    },
+  );
+}
+
+void _registerV4MigrationTest() {
+  test(
+    'v4 migration creates attribution audit without changing passage history',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'race_migration_v4_',
+      );
+      final databasePath = path.join(directory.path, 'legacy_v4.db');
+      final v4 = await databaseFactory.openDatabase(
+        databasePath,
+        options: OpenDatabaseOptions(
+          version: 4,
+          onConfigure: (database) async {
+            await database.execute('PRAGMA foreign_keys = ON');
+          },
+          onCreate: _createV4Schema,
+        ),
+      );
+      await v4.insert('races', {
+        'id': 3,
+        'name': 'Gara v4',
+        'status': 'finished',
+        'created_at': '2026-06-01T10:00:00.000Z',
+        'started_at': '2026-06-03T10:00:00.000Z',
+      });
+      await v4.insert('athletes', {
+        'id': 4,
+        'first_name': 'Ada',
+        'last_name': 'Volpe',
+        'created_at': '2026-06-02T10:00:00.000Z',
+      });
+      await v4.insert('race_athletes', {
+        'id': 5,
+        'race_id': 3,
+        'athlete_id': 4,
+        'bib_number': '007',
+        'assigned_at': '2026-06-03T10:00:00.000Z',
+        'status': 'registered',
+      });
+      await v4.insert('race_passages', {
+        'id': 6,
+        'race_athlete_id': 5,
+        'passage_number': 1,
+        'recorded_at': '2026-06-03T10:10:00.000Z',
+        'source': 'manual',
+        'corrected_recorded_at': '2026-06-03T10:11:00.000Z',
+        'corrected_at': '2026-06-03T10:12:00.000Z',
+      });
+      await v4.insert('race_passage_corrections', {
+        'id': 7,
+        'race_passage_id': 6,
+        'previous_recorded_at': '2026-06-03T10:10:00.000Z',
+        'corrected_recorded_at': '2026-06-03T10:11:00.000Z',
+        'corrected_at': '2026-06-03T10:12:00.000Z',
+        'reason': 'Correzione storica',
+      });
+      await v4.close();
+
+      final migrated = await RaceDatabase().open(databasePath: databasePath);
+      final passage = (await migrated.query('race_passages')).single;
+      final timestampHistory = await migrated.query('race_passage_corrections');
+      final tables = await migrated.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'table'",
+      );
+
+      expect(passage['id'], 6);
+      expect(passage['race_athlete_id'], 5);
+      expect(passage['recorded_at'], '2026-06-03T10:10:00.000Z');
+      expect(passage['corrected_recorded_at'], '2026-06-03T10:11:00.000Z');
+      expect(timestampHistory.single['id'], 7);
+      expect(timestampHistory.single['reason'], 'Correzione storica');
+      expect(
+        tables.map((row) => row['name']),
+        contains('race_passage_attribution_corrections'),
+      );
+      expect(await migrated.rawQuery('PRAGMA foreign_key_check'), isEmpty);
+      expect(
+        (await migrated.rawQuery('PRAGMA user_version')).single['user_version'],
+        5,
+      );
+
+      await migrated.close();
+      await directory.delete(recursive: true);
+    },
+  );
+}
+
+Future<void> _createV4Schema(Database database, int version) async {
+  await _createV3Schema(database, version);
+  await database.execute('ALTER TABLE races ADD COLUMN started_at TEXT');
+  await database.execute('ALTER TABLE races ADD COLUMN finished_at TEXT');
+  await database.execute(
+    "ALTER TABLE race_passages ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'",
+  );
+  await database.execute(
+    'ALTER TABLE race_passages ADD COLUMN corrected_recorded_at TEXT',
+  );
+  await database.execute(
+    'ALTER TABLE race_passages ADD COLUMN corrected_at TEXT',
+  );
+  await database.execute(
+    'ALTER TABLE race_passages ADD COLUMN cancelled_at TEXT',
+  );
+  await database.execute(
+    'ALTER TABLE race_passages ADD COLUMN cancellation_reason TEXT',
+  );
+  await database.execute('''
+    CREATE TABLE race_passage_corrections (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      race_passage_id INTEGER NOT NULL
+        REFERENCES race_passages(id) ON DELETE CASCADE,
+      previous_recorded_at TEXT NOT NULL,
+      corrected_recorded_at TEXT NOT NULL,
+      corrected_at TEXT NOT NULL,
+      reason TEXT
+    )
+  ''');
+}
+
+Future<void> _createV3Schema(Database database, int version) async {
+  await _createV2Schema(database, version);
+  await database.execute('ALTER TABLE athletes ADD COLUMN birth_year INTEGER');
+  await database.execute('ALTER TABLE athletes ADD COLUMN team TEXT');
 }
 
 Future<void> _createV1Schema(Database database, int version) async {

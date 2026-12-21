@@ -5,10 +5,12 @@ import '../../athletes/domain/athlete_repository.dart';
 import '../application/race_dashboard_controller.dart';
 import '../domain/race.dart';
 import '../domain/race_configuration.dart';
+import '../domain/race_passage_repository.dart';
 import '../domain/race_participation_repository.dart';
 import '../domain/race_repository.dart';
 import 'race_archive_screen.dart';
 import 'race_participants_screen.dart';
+import 'race_timing_screen.dart';
 
 class RaceDashboardScreen extends StatefulWidget {
   const RaceDashboardScreen({
@@ -16,12 +18,14 @@ class RaceDashboardScreen extends StatefulWidget {
     required this.repository,
     required this.athleteRepository,
     required this.participationRepository,
+    required this.passageRepository,
     required this.race,
   });
 
   final RaceRepository repository;
   final AthleteRepository athleteRepository;
   final RaceParticipationRepository participationRepository;
+  final RacePassageRepository passageRepository;
   final Race race;
 
   @override
@@ -35,8 +39,10 @@ class _RaceDashboardScreenState extends State<RaceDashboardScreen> {
   void initState() {
     super.initState();
     _controller = RaceDashboardController(
+      widget.repository,
       widget.participationRepository,
-      widget.race.id,
+      widget.passageRepository,
+      widget.race,
     )..load();
   }
 
@@ -46,8 +52,65 @@ class _RaceDashboardScreenState extends State<RaceDashboardScreen> {
     super.dispose();
   }
 
-  Race get race => widget.race;
+  Race get race => _controller.race;
   RaceRepository get repository => widget.repository;
+
+  Future<void> _startRace() async {
+    try {
+      await _controller.start();
+    } catch (error) {
+      _showMessage('Avvio della gara non riuscito: $error');
+    }
+  }
+
+  Future<void> _finishRace() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Terminare la gara?'),
+        content: const Text(
+          'Dopo la conferma non sarà possibile registrare nuovi passaggi.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Continua gara'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Termina gara'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true) {
+      return;
+    }
+    try {
+      await _controller.finish();
+    } catch (error) {
+      _showMessage('Chiusura della gara non riuscita: $error');
+    }
+  }
+
+  Future<void> _openTiming() async {
+    await Navigator.of(context).push<void>(
+      MaterialPageRoute<void>(
+        builder: (_) => RaceTimingScreen(
+          race: race,
+          raceRepository: repository,
+          participationRepository: widget.participationRepository,
+          passageRepository: widget.passageRepository,
+        ),
+      ),
+    );
+    await _controller.load();
+  }
+
+  void _showMessage(String message) {
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -66,6 +129,7 @@ class _RaceDashboardScreenState extends State<RaceDashboardScreen> {
                       repository: repository,
                       athleteRepository: widget.athleteRepository,
                       participationRepository: widget.participationRepository,
+                      passageRepository: widget.passageRepository,
                     ),
                   ),
                 );
@@ -159,7 +223,7 @@ class _RaceDashboardScreenState extends State<RaceDashboardScreen> {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
                               Text(
-                                '00:00:00',
+                                _formatElapsed(_controller.elapsed),
                                 style: Theme.of(context).textTheme.displaySmall
                                     ?.copyWith(
                                       color: AppTheme.charcoal,
@@ -170,20 +234,45 @@ class _RaceDashboardScreenState extends State<RaceDashboardScreen> {
                                     ),
                               ),
                               const SizedBox(height: 12),
-                              SizedBox(
-                                width: double.infinity,
-                                child: FilledButton.icon(
-                                  onPressed: null,
-                                  icon: const Icon(Icons.play_arrow_rounded),
-                                  label: const Text('Avvia cronometraggio'),
+                              if (race.status == RaceStatus.notStarted)
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: FilledButton.icon(
+                                    onPressed: _controller.isLoading
+                                        ? null
+                                        : _startRace,
+                                    icon: const Icon(Icons.play_arrow_rounded),
+                                    label: const Text('Avvia gara'),
+                                  ),
                                 ),
-                              ),
-                              const SizedBox(height: 8),
-                              Text(
-                                'Il cronometraggio sarà disponibile in una prossima versione.',
-                                style: Theme.of(context).textTheme.bodySmall
-                                    ?.copyWith(color: Colors.black54),
-                              ),
+                              if (race.status == RaceStatus.running) ...[
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: FilledButton.icon(
+                                    onPressed: _openTiming,
+                                    icon: const Icon(Icons.timer_rounded),
+                                    label: const Text('Registra passaggi'),
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: OutlinedButton.icon(
+                                    onPressed: _finishRace,
+                                    icon: const Icon(Icons.stop_rounded),
+                                    label: const Text('Termina gara'),
+                                  ),
+                                ),
+                              ],
+                              if (race.status == RaceStatus.finished)
+                                SizedBox(
+                                  width: double.infinity,
+                                  child: OutlinedButton.icon(
+                                    onPressed: _openTiming,
+                                    icon: const Icon(Icons.history_rounded),
+                                    label: const Text('Visualizza passaggi'),
+                                  ),
+                                ),
                             ],
                           ),
                         ),
@@ -395,4 +484,11 @@ String _formatDate(DateTime date) {
   final day = date.day.toString().padLeft(2, '0');
   final month = date.month.toString().padLeft(2, '0');
   return '$day/$month/${date.year}';
+}
+
+String _formatElapsed(Duration duration) {
+  final hours = duration.inHours.toString().padLeft(2, '0');
+  final minutes = duration.inMinutes.remainder(60).toString().padLeft(2, '0');
+  final seconds = duration.inSeconds.remainder(60).toString().padLeft(2, '0');
+  return '$hours:$minutes:$seconds';
 }

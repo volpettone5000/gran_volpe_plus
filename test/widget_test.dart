@@ -8,8 +8,11 @@ import 'package:gran_volpe_plus/features/races/domain/race.dart';
 import 'package:gran_volpe_plus/features/races/domain/race_configuration.dart';
 import 'package:gran_volpe_plus/features/races/domain/race_participation.dart';
 import 'package:gran_volpe_plus/features/races/domain/race_participation_repository.dart';
+import 'package:gran_volpe_plus/features/races/domain/race_passage.dart';
+import 'package:gran_volpe_plus/features/races/domain/race_passage_repository.dart';
 import 'package:gran_volpe_plus/features/races/domain/race_repository.dart';
 import 'package:gran_volpe_plus/features/races/presentation/race_participants_screen.dart';
+import 'package:gran_volpe_plus/features/races/presentation/race_timing_screen.dart';
 
 class _MemoryRaceRepository implements RaceRepository {
   final List<Race> _races = [];
@@ -44,6 +47,48 @@ class _MemoryRaceRepository implements RaceRepository {
 
   @override
   Future<List<Race>> getRaces() async => List.unmodifiable(_races);
+
+  @override
+  Future<Race> startRace(int id) async {
+    final race = (await getRace(id))!;
+    final started = Race(
+      id: race.id,
+      name: race.name,
+      date: race.date,
+      type: race.type,
+      distanceKm: race.distanceKm,
+      mode: race.mode,
+      durationHours: race.durationHours,
+      captureMode: race.captureMode,
+      status: RaceStatus.running,
+      createdAt: race.createdAt,
+      startedAt: DateTime.now().toUtc(),
+      finishedAt: null,
+    );
+    _races[id - 1] = started;
+    return started;
+  }
+
+  @override
+  Future<Race> finishRace(int id) async {
+    final race = (await getRace(id))!;
+    final finished = Race(
+      id: race.id,
+      name: race.name,
+      date: race.date,
+      type: race.type,
+      distanceKm: race.distanceKm,
+      mode: race.mode,
+      durationHours: race.durationHours,
+      captureMode: race.captureMode,
+      status: RaceStatus.finished,
+      createdAt: race.createdAt,
+      startedAt: race.startedAt,
+      finishedAt: DateTime.now().toUtc(),
+    );
+    _races[id - 1] = finished;
+    return finished;
+  }
 }
 
 class _MemoryAthleteRepository implements AthleteRepository {
@@ -172,9 +217,6 @@ class _MemoryParticipationRepository implements RaceParticipationRepository {
       .length;
 
   @override
-  Future<int> countPassages(int raceId) async => 0;
-
-  @override
   Future<List<RaceParticipant>> getParticipants(
     int raceId, {
     bool includeWithdrawn = false,
@@ -280,12 +322,238 @@ class _MemoryParticipationRepository implements RaceParticipationRepository {
   }
 }
 
+class _MemoryPassageRepository implements RacePassageRepository {
+  _MemoryPassageRepository(this._races, this._participations);
+
+  final _MemoryRaceRepository _races;
+  final _MemoryParticipationRepository _participations;
+  final List<RacePassage> _passages = [];
+  final Map<int, List<RacePassageCorrection>> _corrections = {};
+  final Map<int, List<RacePassageAttributionCorrection>>
+  _attributionCorrections = {};
+  int _nextId = 1;
+  int _nextCorrectionId = 1;
+
+  @override
+  Future<List<RacePassage>> getPassages(int raceId, {int? limit}) async {
+    final result =
+        _passages
+            .where(
+              (passage) => passage.participant.participation.raceId == raceId,
+            )
+            .toList()
+          ..sort(
+            (first, second) =>
+                second.effectiveRecordedAt.compareTo(first.effectiveRecordedAt),
+          );
+    return limit == null ? result : result.take(limit).toList();
+  }
+
+  @override
+  Future<RacePassage> recordPassage({
+    required int raceId,
+    required String bibNumber,
+    required DateTime capturedAt,
+    RacePassageSource source = RacePassageSource.manual,
+  }) async {
+    final race = await _races.getRace(raceId);
+    if (race?.status != RaceStatus.running) {
+      throw StateError('La gara non è in corso.');
+    }
+    final registered = (await _participations.getParticipants(raceId))
+        .where((entry) => entry.participation.bibNumber == bibNumber.trim());
+    if (registered.isEmpty) {
+      throw UnregisteredBibNumberException(bibNumber);
+    }
+    final participant = registered.single;
+    final number =
+        _passages
+            .where(
+              (passage) =>
+                  passage.participant.participation.id ==
+                  participant.participation.id,
+            )
+            .fold<int>(
+              0,
+              (maximum, passage) => passage.passageNumber > maximum
+                  ? passage.passageNumber
+                  : maximum,
+            ) +
+        1;
+    final passage = RacePassage(
+      id: _nextId++,
+      participant: participant,
+      passageNumber: number,
+      recordedAt: capturedAt,
+      source: source,
+      correctedRecordedAt: null,
+      correctedAt: null,
+      cancelledAt: null,
+      cancellationReason: null,
+    );
+    _passages.add(passage);
+    return passage;
+  }
+
+  @override
+  Future<RacePassage> correctPassage({
+    required int passageId,
+    required DateTime correctedRecordedAt,
+    String? reason,
+  }) async {
+    final index = _passages.indexWhere((passage) => passage.id == passageId);
+    final passage = _passages[index];
+    final correctedAt = DateTime.now().toUtc();
+    final history = _corrections.putIfAbsent(passageId, () => []);
+    history.add(
+      RacePassageCorrection(
+        id: _nextCorrectionId++,
+        passageId: passageId,
+        previousRecordedAt: passage.effectiveRecordedAt,
+        correctedRecordedAt: correctedRecordedAt,
+        correctedAt: correctedAt,
+        reason: reason,
+      ),
+    );
+    final corrected = RacePassage(
+      id: passage.id,
+      participant: passage.participant,
+      passageNumber: passage.passageNumber,
+      recordedAt: passage.recordedAt,
+      source: passage.source,
+      correctedRecordedAt: correctedRecordedAt,
+      correctedAt: correctedAt,
+      cancelledAt: passage.cancelledAt,
+      cancellationReason: passage.cancellationReason,
+    );
+    _passages[index] = corrected;
+    return corrected;
+  }
+
+  @override
+  Future<RacePassage> reassignPassage({
+    required int passageId,
+    required String newBibNumber,
+  }) async {
+    final index = _passages.indexWhere((passage) => passage.id == passageId);
+    final passage = _passages[index];
+    if (passage.isCancelled) {
+      throw StateError('Passaggio annullato.');
+    }
+    final newParticipant =
+        (await _participations.getParticipants(
+          passage.participant.participation.raceId,
+        )).singleWhere(
+          (participant) =>
+              participant.participation.bibNumber == newBibNumber.trim(),
+          orElse: () => throw UnregisteredBibNumberException(newBibNumber),
+        );
+    if (newParticipant.participation.id ==
+        passage.participant.participation.id) {
+      return passage;
+    }
+    final newPassageNumber =
+        _passages
+            .where(
+              (existing) =>
+                  existing.participant.participation.id ==
+                  newParticipant.participation.id,
+            )
+            .fold<int>(
+              0,
+              (maximum, existing) => existing.passageNumber > maximum
+                  ? existing.passageNumber
+                  : maximum,
+            ) +
+        1;
+    final correctedAt = DateTime.now().toUtc();
+    final history = _attributionCorrections.putIfAbsent(passageId, () => []);
+    history.add(
+      RacePassageAttributionCorrection(
+        id: _nextCorrectionId++,
+        passageId: passage.id,
+        previousParticipationId: passage.participant.participation.id,
+        newParticipationId: newParticipant.participation.id,
+        previousAthleteId: passage.participant.athlete.id,
+        newAthleteId: newParticipant.athlete.id,
+        previousAthleteName: passage.participant.athlete.fullName,
+        newAthleteName: newParticipant.athlete.fullName,
+        previousBibNumber: passage.participant.participation.bibNumber,
+        newBibNumber: newParticipant.participation.bibNumber,
+        previousPassageNumber: passage.passageNumber,
+        newPassageNumber: newPassageNumber,
+        correctedAt: correctedAt,
+      ),
+    );
+    final updated = RacePassage(
+      id: passage.id,
+      participant: newParticipant,
+      passageNumber: newPassageNumber,
+      recordedAt: passage.recordedAt,
+      source: passage.source,
+      correctedRecordedAt: passage.correctedRecordedAt,
+      correctedAt: passage.correctedAt,
+      cancelledAt: passage.cancelledAt,
+      cancellationReason: passage.cancellationReason,
+    );
+    _passages[index] = updated;
+    return updated;
+  }
+
+  @override
+  Future<List<RacePassageCorrection>> getCorrectionHistory(
+    int passageId,
+  ) async {
+    return List.unmodifiable(_corrections[passageId] ?? const []);
+  }
+
+  @override
+  Future<List<RacePassageAttributionCorrection>>
+  getAttributionCorrectionHistory(int passageId) async {
+    return List.unmodifiable(_attributionCorrections[passageId] ?? const []);
+  }
+
+  @override
+  Future<RacePassage> cancelPassage({
+    required int passageId,
+    String? reason,
+  }) async {
+    final index = _passages.indexWhere((passage) => passage.id == passageId);
+    final passage = _passages[index];
+    final cancelled = RacePassage(
+      id: passage.id,
+      participant: passage.participant,
+      passageNumber: passage.passageNumber,
+      recordedAt: passage.recordedAt,
+      source: passage.source,
+      correctedRecordedAt: passage.correctedRecordedAt,
+      correctedAt: passage.correctedAt,
+      cancelledAt: DateTime.now().toUtc(),
+      cancellationReason: reason,
+    );
+    _passages[index] = cancelled;
+    return cancelled;
+  }
+
+  @override
+  Future<int> countActivePassages(int raceId) async => _passages
+      .where(
+        (passage) =>
+            passage.participant.participation.raceId == raceId &&
+            !passage.isCancelled,
+      )
+      .length;
+}
+
 Widget _appWithMemoryRepositories() {
   final athletes = _MemoryAthleteRepository();
+  final races = _MemoryRaceRepository();
+  final participations = _MemoryParticipationRepository(athletes);
   return GranVolpePlusApp(
-    raceRepository: _MemoryRaceRepository(),
+    raceRepository: races,
     athleteRepository: athletes,
-    participationRepository: _MemoryParticipationRepository(athletes),
+    participationRepository: participations,
+    passageRepository: _MemoryPassageRepository(races, participations),
   );
 }
 
@@ -345,7 +613,11 @@ void main() {
     expect(find.text('Gara di prova'), findsOneWidget);
     expect(find.text('Secondo smartphone via Wi-Fi'), findsOneWidget);
     expect(find.text('Non avviata'), findsOneWidget);
-    expect(find.text('Avvia cronometraggio'), findsOneWidget);
+    expect(find.text('Avvia gara'), findsOneWidget);
+    await tester.tap(find.text('Avvia gara'));
+    await tester.pumpAndSettle();
+    expect(find.text('In corso'), findsOneWidget);
+    expect(find.text('Registra passaggi'), findsOneWidget);
 
     await tester.tap(find.byTooltip('Archivio gare'));
     await tester.pumpAndSettle();
@@ -358,11 +630,13 @@ void main() {
   ) async {
     final athletes = _MemoryAthleteRepository();
     final participations = _MemoryParticipationRepository(athletes);
+    final races = _MemoryRaceRepository();
     await tester.pumpWidget(
       GranVolpePlusApp(
-        raceRepository: _MemoryRaceRepository(),
+        raceRepository: races,
         athleteRepository: athletes,
         participationRepository: participations,
+        passageRepository: _MemoryPassageRepository(races, participations),
       ),
     );
 
@@ -527,5 +801,220 @@ void main() {
     expect(find.text('Marta Blu'), findsOneWidget);
     expect(find.text('73'), findsOneWidget);
     expect(await athletes.searchAthletes('Marta Blu'), hasLength(1));
+  });
+
+  testWidgets('manual timing accepts repeated leading-zero bib passages', (
+    WidgetTester tester,
+  ) async {
+    final athletes = _MemoryAthleteRepository();
+    final participations = _MemoryParticipationRepository(athletes);
+    final races = _MemoryRaceRepository();
+    final passages = _MemoryPassageRepository(races, participations);
+    final race = await races.createRace(
+      const RaceConfiguration(
+        name: 'Circuito widget',
+        date: null,
+        type: RaceType.circuit,
+        distanceKm: 2.5,
+        mode: RaceMode.distance,
+        durationHours: null,
+        captureMode: CaptureMode.smartphoneMainCamera,
+      ),
+    );
+    final athlete = await athletes.createAthlete(
+      firstName: 'Ada',
+      lastName: 'Volpe',
+    );
+    await participations.registerAthlete(
+      raceId: race.id,
+      athleteId: athlete.id,
+      bibNumber: '007',
+    );
+    final runningRace = await races.startRace(race.id);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RaceTimingScreen(
+          race: runningRace,
+          raceRepository: races,
+          participationRepository: participations,
+          passageRepository: passages,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('00:00:00'), findsOneWidget);
+
+    final bibField = find.widgetWithText(TextField, 'Numero pettorale');
+    await tester.enterText(bibField, '007');
+    await tester.tap(find.byIcon(Icons.add_rounded));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Passaggio registrato per Ada Volpe'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('#007 · Ada Volpe'), findsOneWidget);
+    expect(find.textContaining('Giro 1 · tempo giro:'), findsOneWidget);
+    expect(find.textContaining('Tempo gara:'), findsOneWidget);
+    expect(find.textContaining('Distanza: 2.50 km'), findsOneWidget);
+
+    await tester.enterText(bibField, '007');
+    await tester.tap(find.byIcon(Icons.add_rounded));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Giro 2 · tempo giro:'), findsOneWidget);
+    expect(find.textContaining('Giri: 2'), findsOneWidget);
+    expect(await passages.countActivePassages(race.id), 2);
+  });
+
+  testWidgets('single-lap timing distinguishes finish from later passages', (
+    WidgetTester tester,
+  ) async {
+    final athletes = _MemoryAthleteRepository();
+    final participations = _MemoryParticipationRepository(athletes);
+    final races = _MemoryRaceRepository();
+    final passages = _MemoryPassageRepository(races, participations);
+    final race = await races.createRace(
+      const RaceConfiguration(
+        name: 'Gara singolo giro',
+        date: null,
+        type: RaceType.singleLap,
+        distanceKm: 5,
+        mode: RaceMode.distance,
+        durationHours: null,
+        captureMode: CaptureMode.smartphoneMainCamera,
+      ),
+    );
+    final athlete = await athletes.createAthlete(
+      firstName: 'Ada',
+      lastName: 'Volpe',
+    );
+    await participations.registerAthlete(
+      raceId: race.id,
+      athleteId: athlete.id,
+      bibNumber: '007',
+    );
+    final runningRace = await races.startRace(race.id);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RaceTimingScreen(
+          race: runningRace,
+          raceRepository: races,
+          participationRepository: participations,
+          passageRepository: passages,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    final bibField = find.widgetWithText(TextField, 'Numero pettorale');
+    await tester.enterText(bibField, '007');
+    await tester.tap(find.byIcon(Icons.add_rounded));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('ARRIVO · tempo giro:'), findsOneWidget);
+
+    await tester.enterText(bibField, '007');
+    await tester.tap(find.byIcon(Icons.add_rounded));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Dopo l’arrivo · intervallo:'), findsOneWidget);
+    expect(find.textContaining('ARRIVO · tempo giro:'), findsOneWidget);
+    expect(find.textContaining('Distanza: 5.00 km'), findsNWidgets(2));
+    expect(find.textContaining('Giri:'), findsNothing);
+    expect(await passages.countActivePassages(race.id), 2);
+  });
+
+  testWidgets('reassigns a passage with preview, confirmation and audit', (
+    WidgetTester tester,
+  ) async {
+    final athletes = _MemoryAthleteRepository();
+    final participations = _MemoryParticipationRepository(athletes);
+    final races = _MemoryRaceRepository();
+    final passages = _MemoryPassageRepository(races, participations);
+    final race = await races.createRace(
+      const RaceConfiguration(
+        name: 'Circuito riassegnazione',
+        date: null,
+        type: RaceType.circuit,
+        distanceKm: 2.5,
+        mode: RaceMode.distance,
+        durationHours: null,
+        captureMode: CaptureMode.smartphoneMainCamera,
+      ),
+    );
+    final sourceAthlete = await athletes.createAthlete(
+      firstName: 'Ada',
+      lastName: 'Volpe',
+    );
+    final targetAthlete = await athletes.createAthlete(
+      firstName: 'Luca',
+      lastName: 'Neri',
+    );
+    await participations.registerAthlete(
+      raceId: race.id,
+      athleteId: sourceAthlete.id,
+      bibNumber: '007',
+    );
+    await participations.registerAthlete(
+      raceId: race.id,
+      athleteId: targetAthlete.id,
+      bibNumber: '7',
+    );
+    final startedRace = await races.startRace(race.id);
+    final start = startedRace.startedAt!;
+    await passages.recordPassage(
+      raceId: race.id,
+      bibNumber: '007',
+      capturedAt: start.add(const Duration(minutes: 5)),
+    );
+    await passages.recordPassage(
+      raceId: race.id,
+      bibNumber: '7',
+      capturedAt: start.add(const Duration(minutes: 3)),
+    );
+    final finishedRace = await races.finishRace(race.id);
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RaceTimingScreen(
+          race: finishedRace,
+          raceRepository: races,
+          participationRepository: participations,
+          passageRepository: passages,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Azioni passaggio').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Correggi pettorale'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextField, 'Nuovo numero pettorale'),
+      '7',
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Atleta trovato'), findsOneWidget);
+    expect(find.text('#7 · Luca Neri'), findsNWidgets(2));
+
+    await tester.tap(find.text('Conferma correzione'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Passaggio assegnato a Luca Neri'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('#7 · Luca Neri'), findsNWidgets(2));
+    expect(find.textContaining('Giro 1 · tempo giro:'), findsOneWidget);
+    expect(find.textContaining('Giro 2 · tempo giro:'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Azioni passaggio').first);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cronologia correzioni'));
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining('#007 · Ada Volpe → #7 · Luca Neri'),
+      findsOneWidget,
+    );
+    expect(find.textContaining('Corretto il '), findsOneWidget);
   });
 }

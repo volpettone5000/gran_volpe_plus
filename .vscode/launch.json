@@ -1,0 +1,16 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Gran Volpe Plus (Chrome localhost:8082)",
+      "type": "dart",
+      "request": "launch",
+      "deviceId": "chrome",
+      "program": "lib/main.dart",
+      "toolArgs": [
+        "--web-hostname=localhost",
+        "--web-port=8082"
+      ]
+    }
+  ]
+}

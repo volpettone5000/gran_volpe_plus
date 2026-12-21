@@ -51,6 +51,40 @@ class RaceLocalDataSource {
     return rows.map(_fromRow).toList(growable: false);
   }
 
+  Future<Race> startRace(int id) async {
+    final startedAt = DateTime.now().toUtc();
+    final changed = await _database.update(
+      'races',
+      {
+        'status': RaceStatus.running.name,
+        'started_at': startedAt.toIso8601String(),
+      },
+      where: 'id = ? AND status = ?',
+      whereArgs: [id, RaceStatus.notStarted.name],
+    );
+    if (changed == 0) {
+      throw StateError('La gara $id non esiste o è già stata avviata.');
+    }
+    return (await getRace(id))!;
+  }
+
+  Future<Race> finishRace(int id) async {
+    final finishedAt = DateTime.now().toUtc();
+    final changed = await _database.update(
+      'races',
+      {
+        'status': RaceStatus.finished.name,
+        'finished_at': finishedAt.toIso8601String(),
+      },
+      where: 'id = ? AND status = ?',
+      whereArgs: [id, RaceStatus.running.name],
+    );
+    if (changed == 0) {
+      throw StateError('La gara $id non esiste o non è in corso.');
+    }
+    return (await getRace(id))!;
+  }
+
   Race _fromRow(Map<String, Object?> row) {
     return Race(
       id: row['id']! as int,
@@ -65,6 +99,12 @@ class RaceLocalDataSource {
       captureMode: CaptureMode.values.byName(row['capture_mode']! as String),
       status: RaceStatus.values.byName(row['status']! as String),
       createdAt: DateTime.parse(row['created_at']! as String),
+      startedAt: row['started_at'] == null
+          ? null
+          : DateTime.parse(row['started_at']! as String),
+      finishedAt: row['finished_at'] == null
+          ? null
+          : DateTime.parse(row['finished_at']! as String),
     );
   }
 }

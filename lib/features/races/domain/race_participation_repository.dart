@@ -32,8 +32,6 @@ abstract interface class RaceParticipationRepository {
   Future<void> withdrawParticipation(int participationId);
 
   Future<int> countActiveParticipants(int raceId);
-
-  Future<int> countPassages(int raceId);
 }
 
 class RaceRegistrationDraft {

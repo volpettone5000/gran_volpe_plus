@@ -6,7 +6,9 @@ import 'package:gran_volpe_plus/features/athletes/data/sqlite_athlete_repository
 import 'package:gran_volpe_plus/features/races/data/race_database.dart';
 import 'package:gran_volpe_plus/features/races/data/race_local_data_source.dart';
 import 'package:gran_volpe_plus/features/races/data/race_participation_local_data_source.dart';
+import 'package:gran_volpe_plus/features/races/data/race_passage_local_data_source.dart';
 import 'package:gran_volpe_plus/features/races/data/sqlite_race_participation_repository.dart';
+import 'package:gran_volpe_plus/features/races/data/sqlite_race_passage_repository.dart';
 import 'package:gran_volpe_plus/features/races/data/sqlite_race_repository.dart';
 import 'package:gran_volpe_plus/features/races/domain/race_configuration.dart';
 import 'package:gran_volpe_plus/features/races/domain/race_participation.dart';
@@ -82,6 +84,9 @@ void main() {
       final participations = SqliteRaceParticipationRepository(
         RaceParticipationLocalDataSource(database),
       );
+      final passages = SqliteRacePassageRepository(
+        RacePassageLocalDataSource(database),
+      );
       final races = SqliteRaceRepository(RaceLocalDataSource(database));
       final race = await races.createRace(_configuration('Circuito'));
       final athlete = await athletes.createAthlete(
@@ -129,7 +134,7 @@ void main() {
       expect(reentered.status, ParticipationStatus.registered);
       expect(withdrawnAndActive, hasLength(2));
       expect(passage['race_athlete_id'], entry.id);
-      expect(await participations.countPassages(race.id), 1);
+      expect(await passages.countActivePassages(race.id), 1);
       expect(savedAthlete.single.id, athlete.id);
       expect(savedAthlete.single.birthYear, 1997);
       expect(savedAthlete.single.team, 'Atletica Volpe');

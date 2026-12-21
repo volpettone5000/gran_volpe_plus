@@ -278,16 +278,6 @@ class RaceParticipationLocalDataSource {
     return Sqflite.firstIntValue(result) ?? 0;
   }
 
-  Future<int> countPassages(int raceId) async {
-    final result = await _database.rawQuery(
-      'SELECT COUNT(*) AS count FROM race_passages p '
-      'JOIN race_athletes r ON r.id = p.race_athlete_id '
-      'WHERE r.race_id = ?',
-      [raceId],
-    );
-    return Sqflite.firstIntValue(result) ?? 0;
-  }
-
   Future<RaceParticipation> _getParticipation(
     DatabaseExecutor database,
     int id,

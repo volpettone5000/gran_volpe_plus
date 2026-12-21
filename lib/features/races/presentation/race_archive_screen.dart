@@ -4,6 +4,7 @@ import '../../../theme/app_theme.dart';
 import '../../athletes/domain/athlete_repository.dart';
 import '../application/race_archive_controller.dart';
 import '../domain/race.dart';
+import '../domain/race_passage_repository.dart';
 import '../domain/race_participation_repository.dart';
 import '../domain/race_repository.dart';
 import 'race_dashboard_screen.dart';
@@ -14,11 +15,13 @@ class RaceArchiveScreen extends StatefulWidget {
     required this.repository,
     required this.athleteRepository,
     required this.participationRepository,
+    required this.passageRepository,
   });
 
   final RaceRepository repository;
   final AthleteRepository athleteRepository;
   final RaceParticipationRepository participationRepository;
+  final RacePassageRepository passageRepository;
 
   @override
   State<RaceArchiveScreen> createState() => _RaceArchiveScreenState();
@@ -88,6 +91,7 @@ class _RaceArchiveScreenState extends State<RaceArchiveScreen> {
                         repository: widget.repository,
                         athleteRepository: widget.athleteRepository,
                         participationRepository: widget.participationRepository,
+                        passageRepository: widget.passageRepository,
                         race: race,
                       ),
                     ),

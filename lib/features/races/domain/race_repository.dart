@@ -7,4 +7,8 @@ abstract interface class RaceRepository {
   Future<Race?> getRace(int id);
 
   Future<List<Race>> getRaces();
+
+  Future<Race> startRace(int id);
+
+  Future<Race> finishRace(int id);
 }

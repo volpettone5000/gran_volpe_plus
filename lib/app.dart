@@ -5,6 +5,7 @@ import 'features/athletes/presentation/athlete_directory_screen.dart';
 import 'features/home/presentation/home_screen.dart';
 import 'features/races/domain/race_repository.dart';
 import 'features/races/domain/race_participation_repository.dart';
+import 'features/races/domain/race_passage_repository.dart';
 import 'features/races/presentation/race_archive_screen.dart';
 import 'features/races/presentation/race_configuration_screen.dart';
 import 'theme/app_theme.dart';
@@ -15,11 +16,13 @@ class GranVolpePlusApp extends StatelessWidget {
     required this.raceRepository,
     required this.athleteRepository,
     required this.participationRepository,
+    required this.passageRepository,
   });
 
   final RaceRepository raceRepository;
   final AthleteRepository athleteRepository;
   final RaceParticipationRepository participationRepository;
+  final RacePassageRepository passageRepository;
 
   @override
   Widget build(BuildContext context) {
@@ -34,6 +37,7 @@ class GranVolpePlusApp extends StatelessWidget {
                 repository: raceRepository,
                 athleteRepository: athleteRepository,
                 participationRepository: participationRepository,
+                passageRepository: passageRepository,
               ),
             ),
           );
@@ -45,6 +49,7 @@ class GranVolpePlusApp extends StatelessWidget {
                 repository: raceRepository,
                 athleteRepository: athleteRepository,
                 participationRepository: participationRepository,
+                passageRepository: passageRepository,
               ),
             ),
           );

@@ -14,6 +14,8 @@ class Race {
     required this.captureMode,
     required this.status,
     required this.createdAt,
+    this.startedAt,
+    this.finishedAt,
   });
 
   final int id;
@@ -26,4 +28,6 @@ class Race {
   final CaptureMode captureMode;
   final RaceStatus status;
   final DateTime createdAt;
+  final DateTime? startedAt;
+  final DateTime? finishedAt;
 }

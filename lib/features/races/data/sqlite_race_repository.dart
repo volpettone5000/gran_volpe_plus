@@ -22,4 +22,14 @@ class SqliteRaceRepository implements RaceRepository {
   Future<List<Race>> getRaces() {
     return _dataSource.getRaces();
   }
+
+  @override
+  Future<Race> startRace(int id) {
+    return _dataSource.startRace(id);
+  }
+
+  @override
+  Future<Race> finishRace(int id) {
+    return _dataSource.finishRace(id);
+  }
 }

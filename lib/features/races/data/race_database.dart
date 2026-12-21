@@ -5,7 +5,7 @@ import 'package:sqflite/sqflite.dart';
 
 class RaceDatabase {
   static const databaseName = 'gran_volpe_plus.db';
-  static const schemaVersion = 3;
+  static const schemaVersion = 5;
 
   Future<Database> open({String? databasePath}) async {
     final resolvedPath =
@@ -36,6 +36,8 @@ class RaceDatabase {
     await _createAthleteTable(database);
     await _createParticipationTable(database, 'race_athletes');
     await _createPassagesTable(database, 'race_passages', 'race_athletes');
+    await _createPassageCorrectionsTable(database);
+    await _createPassageAttributionCorrectionsTable(database);
     await _createIndexes(database);
   }
 
@@ -50,6 +52,37 @@ class RaceDatabase {
     if (oldVersion < 3) {
       await _migrateV2ToV3(database);
     }
+    if (oldVersion < 4) {
+      await _migrateV3ToV4(database);
+    }
+    if (oldVersion < 5) {
+      await _migrateV4ToV5(database);
+    }
+  }
+
+  Future<void> _migrateV4ToV5(Database database) async {
+    await _createPassageAttributionCorrectionsTable(database);
+  }
+
+  Future<void> _migrateV3ToV4(Database database) async {
+    await database.execute('ALTER TABLE races ADD COLUMN started_at TEXT');
+    await database.execute('ALTER TABLE races ADD COLUMN finished_at TEXT');
+    await database.execute('''
+      ALTER TABLE race_passages ADD COLUMN source TEXT NOT NULL DEFAULT 'manual'
+    ''');
+    await database.execute(
+      'ALTER TABLE race_passages ADD COLUMN corrected_recorded_at TEXT',
+    );
+    await database.execute(
+      'ALTER TABLE race_passages ADD COLUMN corrected_at TEXT',
+    );
+    await database.execute(
+      'ALTER TABLE race_passages ADD COLUMN cancelled_at TEXT',
+    );
+    await database.execute(
+      'ALTER TABLE race_passages ADD COLUMN cancellation_reason TEXT',
+    );
+    await _createPassageCorrectionsTable(database);
   }
 
   Future<void> _migrateV2ToV3(Database database) async {
@@ -97,6 +130,7 @@ class RaceDatabase {
       database,
       'race_passages_v2',
       'race_athletes_v2',
+      includeTimingFields: false,
     );
     await database.execute('''
       INSERT INTO race_athletes_v2 (
@@ -210,6 +244,8 @@ class RaceDatabase {
           status IN ('notStarted', 'running', 'finished', 'cancelled')
         ),
         created_at TEXT NOT NULL,
+        started_at TEXT,
+        finished_at TEXT,
         CHECK (
           (mode = 'distance' AND duration_hours IS NULL) OR
           (mode = 'duration' AND duration_hours > 0)
@@ -253,8 +289,18 @@ class RaceDatabase {
   Future<void> _createPassagesTable(
     Database database,
     String tableName,
-    String participantTable,
-  ) async {
+    String participantTable, {
+    bool includeTimingFields = true,
+  }) async {
+    final timingFields = includeTimingFields
+        ? '''
+        source TEXT NOT NULL DEFAULT 'manual',
+        corrected_recorded_at TEXT,
+        corrected_at TEXT,
+        cancelled_at TEXT,
+        cancellation_reason TEXT,
+        '''
+        : '';
     await database.execute('''
       CREATE TABLE $tableName (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -262,8 +308,54 @@ class RaceDatabase {
           REFERENCES $participantTable(id) ON DELETE CASCADE,
         passage_number INTEGER NOT NULL CHECK (passage_number > 0),
         recorded_at TEXT NOT NULL,
+        $timingFields
         UNIQUE (race_athlete_id, passage_number)
       )
+    ''');
+  }
+
+  Future<void> _createPassageCorrectionsTable(Database database) async {
+    await database.execute('''
+      CREATE TABLE race_passage_corrections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        race_passage_id INTEGER NOT NULL
+          REFERENCES race_passages(id) ON DELETE CASCADE,
+        previous_recorded_at TEXT NOT NULL,
+        corrected_recorded_at TEXT NOT NULL,
+        corrected_at TEXT NOT NULL,
+        reason TEXT
+      )
+    ''');
+    await database.execute('''
+      CREATE INDEX race_passage_corrections_passage
+      ON race_passage_corrections(race_passage_id, corrected_at)
+    ''');
+  }
+
+  Future<void> _createPassageAttributionCorrectionsTable(
+    Database database,
+  ) async {
+    await database.execute('''
+      CREATE TABLE race_passage_attribution_corrections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        race_passage_id INTEGER NOT NULL
+          REFERENCES race_passages(id) ON DELETE CASCADE,
+        previous_race_athlete_id INTEGER NOT NULL,
+        new_race_athlete_id INTEGER NOT NULL,
+        previous_athlete_id INTEGER NOT NULL,
+        new_athlete_id INTEGER NOT NULL,
+        previous_athlete_name TEXT NOT NULL,
+        new_athlete_name TEXT NOT NULL,
+        previous_bib_number TEXT NOT NULL,
+        new_bib_number TEXT NOT NULL,
+        previous_passage_number INTEGER NOT NULL,
+        new_passage_number INTEGER NOT NULL,
+        corrected_at TEXT NOT NULL
+      )
+    ''');
+    await database.execute('''
+      CREATE INDEX race_passage_attribution_corrections_passage
+      ON race_passage_attribution_corrections(race_passage_id, corrected_at, id)
     ''');
   }
 

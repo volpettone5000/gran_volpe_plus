@@ -74,9 +74,4 @@ class SqliteRaceParticipationRepository implements RaceParticipationRepository {
   Future<int> countActiveParticipants(int raceId) {
     return _dataSource.countActiveParticipants(raceId);
   }
-
-  @override
-  Future<int> countPassages(int raceId) {
-    return _dataSource.countPassages(raceId);
-  }
 }

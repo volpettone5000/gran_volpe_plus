@@ -96,4 +96,53 @@ void main() {
 
     await database.close();
   });
+
+  test(
+    'race start and finish are single persisted state transitions',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'race_state_test_',
+      );
+      final databasePath = path.join(directory.path, 'race_state.db');
+      final database = await RaceDatabase().open(databasePath: databasePath);
+      final repository = SqliteRaceRepository(RaceLocalDataSource(database));
+      final race = await repository.createRace(
+        const RaceConfiguration(
+          name: 'Stato gara',
+          date: null,
+          type: RaceType.singleLap,
+          distanceKm: 5,
+          mode: RaceMode.distance,
+          durationHours: null,
+          captureMode: CaptureMode.smartphoneMainCamera,
+        ),
+      );
+
+      final started = await repository.startRace(race.id);
+      expect(started.status, RaceStatus.running);
+      expect(started.startedAt, isNotNull);
+      expect(started.startedAt!.isUtc, isTrue);
+      await expectLater(repository.startRace(race.id), throwsStateError);
+      await database.close();
+
+      final reopened = await RaceDatabase().open(databasePath: databasePath);
+      final reopenedRepository = SqliteRaceRepository(
+        RaceLocalDataSource(reopened),
+      );
+      final running = await reopenedRepository.getRace(race.id);
+      expect(running?.startedAt, started.startedAt);
+      expect(running?.status, RaceStatus.running);
+
+      final finished = await reopenedRepository.finishRace(race.id);
+      expect(finished.status, RaceStatus.finished);
+      expect(finished.finishedAt, isNotNull);
+      expect(finished.finishedAt!.compareTo(finished.startedAt!) >= 0, isTrue);
+      await expectLater(
+        reopenedRepository.finishRace(race.id),
+        throwsStateError,
+      );
+      await reopened.close();
+      await directory.delete(recursive: true);
+    },
+  );
 }

@@ -9,7 +9,9 @@ import 'features/athletes/data/sqlite_athlete_repository.dart';
 import 'features/races/data/race_database.dart';
 import 'features/races/data/race_local_data_source.dart';
 import 'features/races/data/race_participation_local_data_source.dart';
+import 'features/races/data/race_passage_local_data_source.dart';
 import 'features/races/data/sqlite_race_participation_repository.dart';
+import 'features/races/data/sqlite_race_passage_repository.dart';
 import 'features/races/data/sqlite_race_repository.dart';
 
 Future<void> main() async {
@@ -25,11 +27,15 @@ Future<void> main() async {
   final participationRepository = SqliteRaceParticipationRepository(
     RaceParticipationLocalDataSource(database),
   );
+  final passageRepository = SqliteRacePassageRepository(
+    RacePassageLocalDataSource(database),
+  );
   runApp(
     GranVolpePlusApp(
       raceRepository: repository,
       athleteRepository: athleteRepository,
       participationRepository: participationRepository,
+      passageRepository: passageRepository,
     ),
   );
 }
