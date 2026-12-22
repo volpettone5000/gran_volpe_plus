@@ -27,6 +27,19 @@ un'altra origine e un archivio IndexedDB distinto.
 
 Questa configurazione riguarda solo l'avvio Web; non modifica l'avvio Android.
 
+## Associazione locale tra dispositivi Android
+
+Apri **Connessione dispositivi** dalla schermata iniziale. Sul telefono host
+inserisci il suo IPv4 Wi-Fi e avvia la sessione; il client deve essere connesso
+alla stessa rete e scansionare il QR dall'app. Prima dell'associazione, confronta
+il codice mostrato su entrambi i telefoni: l'host deve accettare esplicitamente
+ogni richiesta. Il QR scade dopo due minuti e il pairing usa HTTPS con certificate
+pinning. Il pairing locale non è supportato sul Web.
+Durante una sessione host Android, finché la schermata resta in primo piano,
+l'app impedisce lo standby automatico dello schermo; il blocco manuale o la
+terminazione del processo non sono impediti né garantiscono la continuità del
+server.
+
 ## Getting Started
 
 This project is a starting point for a Flutter application.

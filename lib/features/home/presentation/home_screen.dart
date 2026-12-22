@@ -8,11 +8,13 @@ class HomeScreen extends StatelessWidget {
     this.onCreateRace,
     this.onOpenArchive,
     this.onOpenAthletes,
+    this.onOpenCapturePairing,
   });
 
   final ValueChanged<BuildContext>? onCreateRace;
   final ValueChanged<BuildContext>? onOpenArchive;
   final ValueChanged<BuildContext>? onOpenAthletes;
+  final ValueChanged<BuildContext>? onOpenCapturePairing;
 
   @override
   Widget build(BuildContext context) {
@@ -66,13 +68,15 @@ class HomeScreen extends StatelessWidget {
                       ),
                       const SizedBox(height: 16),
                       _SectionsGrid(
-                        width: constraints.maxWidth,
                         onOpenArchive: onOpenArchive == null
                             ? null
                             : () => onOpenArchive!(context),
                         onOpenAthletes: onOpenAthletes == null
                             ? null
                             : () => onOpenAthletes!(context),
+                        onOpenCapturePairing: onOpenCapturePairing == null
+                            ? null
+                            : () => onOpenCapturePairing!(context),
                       ),
                     ],
                   ),
@@ -103,24 +107,26 @@ class _BrandHeader extends StatelessWidget {
           child: const Icon(Icons.flag_rounded, color: Colors.white, size: 27),
         ),
         const SizedBox(width: 14),
-        Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              'GRAN VOLPE PLUS',
-              style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                color: AppTheme.charcoal,
-                fontWeight: FontWeight.w800,
-                letterSpacing: 0.7,
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'GRAN VOLPE PLUS',
+                style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                  color: AppTheme.charcoal,
+                  fontWeight: FontWeight.w800,
+                  letterSpacing: 0.7,
+                ),
               ),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              'by VolpeLabs',
-              style: Theme.of(context).textTheme.bodySmall
-                  ?.copyWith(color: Colors.black54, letterSpacing: 0.2),
-            ),
-          ],
+              const SizedBox(height: 2),
+              Text(
+                'by VolpeLabs',
+                style: Theme.of(context).textTheme.bodySmall
+                    ?.copyWith(color: Colors.black54, letterSpacing: 0.2),
+              ),
+            ],
+          ),
         ),
       ],
     );
@@ -242,49 +248,80 @@ class _NewRaceCard extends StatelessWidget {
 
 class _SectionsGrid extends StatelessWidget {
   const _SectionsGrid({
-    required this.width,
     required this.onOpenArchive,
     required this.onOpenAthletes,
+    required this.onOpenCapturePairing,
   });
 
-  final double width;
   final VoidCallback? onOpenArchive;
   final VoidCallback? onOpenAthletes;
+  final VoidCallback? onOpenCapturePairing;
 
   @override
   Widget build(BuildContext context) {
-    final columns = width >= 900
-        ? 3
-        : width >= 600
-        ? 2
-        : 1;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final width = constraints.maxWidth;
+        final columns = width >= 900
+            ? 3
+            : width >= 600
+            ? 2
+            : 1;
+        const spacing = 16.0;
+        final cardWidth = (width - spacing * (columns - 1)) / columns;
+        final cards = [
+          _SectionCard(
+            icon: Icons.groups_2_outlined,
+            title: 'Gestione atleti',
+            description: 'Consulta e organizza gli atleti.',
+            onTap: onOpenAthletes,
+          ),
+          _SectionCard(
+            icon: Icons.emoji_events_outlined,
+            title: 'Archivio gare',
+            description: 'Ritrova le gare passate.',
+            onTap: onOpenArchive,
+          ),
+          const _SectionCard(
+            icon: Icons.settings_outlined,
+            title: 'Impostazioni',
+            description: 'Personalizza la tua esperienza.',
+          ),
+          _SectionCard(
+            icon: Icons.qr_code_2,
+            title: 'Connessione dispositivi',
+            description: 'Associa un dispositivo sulla rete Wi-Fi.',
+            onTap: onOpenCapturePairing,
+          ),
+        ];
+        final rows = <Widget>[];
+        for (var start = 0; start < cards.length; start += columns) {
+          final rowCards = cards.skip(start).take(columns).toList();
+          rows.add(
+            IntrinsicHeight(
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  for (var index = 0; index < rowCards.length; index++) ...[
+                    SizedBox(width: cardWidth, child: rowCards[index]),
+                    if (index < rowCards.length - 1)
+                      const SizedBox(width: spacing),
+                  ],
+                ],
+              ),
+            ),
+          );
+        }
 
-    return GridView.count(
-      crossAxisCount: columns,
-      crossAxisSpacing: 16,
-      mainAxisSpacing: 16,
-      childAspectRatio: columns == 1 ? 2.5 : 1.65,
-      shrinkWrap: true,
-      physics: const NeverScrollableScrollPhysics(),
-      children: [
-        _SectionCard(
-          icon: Icons.groups_2_outlined,
-          title: 'Gestione atleti',
-          description: 'Consulta e organizza gli atleti.',
-          onTap: onOpenAthletes,
-        ),
-        _SectionCard(
-          icon: Icons.emoji_events_outlined,
-          title: 'Archivio gare',
-          description: 'Ritrova le gare passate.',
-          onTap: onOpenArchive,
-        ),
-        const _SectionCard(
-          icon: Icons.settings_outlined,
-          title: 'Impostazioni',
-          description: 'Personalizza la tua esperienza.',
-        ),
-      ],
+        return Column(
+          children: [
+            for (var index = 0; index < rows.length; index++) ...[
+              if (index > 0) const SizedBox(height: spacing),
+              rows[index],
+            ],
+          ],
+        );
+      },
     );
   }
 }
@@ -318,9 +355,11 @@ class _SectionCard extends StatelessWidget {
           ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Icon(icon, color: AppTheme.orange, size: 27),
+              const SizedBox(height: 16),
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [

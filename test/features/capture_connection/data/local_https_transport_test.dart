@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -23,8 +24,10 @@ void main() {
         LocalTransportRequest? receivedRequest;
         final server = await bindLocalHttps(
           ipv4Address: InternetAddress.loopbackIPv4.address,
-          authorizer: (authorization) async =>
-              authorization == 'Bearer test-credential',
+          authorizer: (context) async =>
+              context.authorizationHeader == 'Bearer test-credential'
+              ? const LocalRequestAuthorization.allow()
+              : const LocalRequestAuthorization.deny(),
           handler: (request) async {
             handlerCalls++;
             receivedRequest = request;
@@ -73,7 +76,7 @@ void main() {
     test('rejects a client certificate fingerprint mismatch', () async {
       final server = await bindLocalHttps(
         ipv4Address: InternetAddress.loopbackIPv4.address,
-        authorizer: (_) async => true,
+        authorizer: (_) async => const LocalRequestAuthorization.allow(),
         handler: (_) async => LocalTransportResponse(
           statusCode: HttpStatus.ok,
           headers: const {},
@@ -98,11 +101,63 @@ void main() {
       );
     });
 
+    test(
+      'a heartbeat timeout aborts its pending request and client can retry',
+      () async {
+        final firstRequestStarted = Completer<void>();
+        final releaseFirstRequest = Completer<void>();
+        var requestsReceived = 0;
+        final server = await bindLocalHttps(
+          ipv4Address: InternetAddress.loopbackIPv4.address,
+          authorizer: (_) async => const LocalRequestAuthorization.allow(),
+          handler: (_) async {
+            requestsReceived++;
+            if (requestsReceived == 1) {
+              firstRequestStarted.complete();
+              await releaseFirstRequest.future;
+            }
+            return LocalTransportResponse(
+              statusCode: HttpStatus.ok,
+              headers: const {},
+              body: 'ok'.codeUnits,
+            );
+          },
+        );
+        addTearDown(server.close);
+        final client = connectLocalHttps(
+          ipv4Address: server.bindAddress,
+          port: server.port,
+          certificateSha256: server.certificateSha256,
+        );
+        addTearDown(client.close);
+
+        final timedOutRequest = client.send(
+          method: 'POST',
+          path: '/heartbeat',
+          timeout: const Duration(seconds: 1),
+        );
+        await firstRequestStarted.future.timeout(const Duration(seconds: 5));
+        await expectLater(
+          timedOutRequest,
+          throwsA(isA<LocalHttpsTransportException>()),
+        );
+        releaseFirstRequest.complete();
+
+        final retry = await client.send(
+          method: 'POST',
+          path: '/heartbeat',
+          timeout: const Duration(seconds: 2),
+        );
+        expect(retry.statusCode, HttpStatus.ok);
+        expect(requestsReceived, 2);
+      },
+    );
+
     test('does not allow binding to all interfaces', () async {
       await expectLater(
         bindLocalHttps(
           ipv4Address: InternetAddress.anyIPv4.address,
-          authorizer: (_) async => true,
+          authorizer: (_) async => const LocalRequestAuthorization.allow(),
           handler: (_) async => LocalTransportResponse(
             statusCode: HttpStatus.ok,
             headers: const {},

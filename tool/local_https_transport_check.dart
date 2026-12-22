@@ -41,8 +41,10 @@ class _LocalHttpsTransportCheckAppState
     try {
       server = await bindLocalHttps(
         ipv4Address: _addressController.text.trim(),
-        authorizer: (authorization) async =>
-            authorization == 'Bearer android-transport-check',
+        authorizer: (context) async =>
+            context.authorizationHeader == 'Bearer android-transport-check'
+            ? const LocalRequestAuthorization.allow()
+            : const LocalRequestAuthorization.deny(),
         handler: (request) async => LocalTransportResponse(
           statusCode: HttpStatus.ok,
           headers: const {'content-type': 'text/plain'},

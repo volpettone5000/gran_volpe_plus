@@ -571,6 +571,20 @@ void main() {
     expect(find.text('Gestione atleti'), findsOneWidget);
     expect(find.text('Archivio gare'), findsOneWidget);
     expect(find.text('Impostazioni'), findsOneWidget);
+    expect(find.text('Connessione dispositivi'), findsOneWidget);
+  });
+
+  testWidgets('opens the host or client pairing flow from home', (
+    WidgetTester tester,
+  ) async {
+    await tester.pumpWidget(_appWithMemoryRepositories());
+
+    await tester.ensureVisible(find.text('Connessione dispositivi'));
+    await tester.tap(find.text('Connessione dispositivi'));
+    await tester.pumpAndSettle();
+
+    expect(find.text('Crea sessione e mostra QR'), findsOneWidget);
+    expect(find.text('Scansiona QR'), findsOneWidget);
   });
 
   testWidgets('creates a race, opens its dashboard and lists it in archive', (

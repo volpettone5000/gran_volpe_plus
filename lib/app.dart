@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'features/athletes/domain/athlete_repository.dart';
 import 'features/athletes/presentation/athlete_directory_screen.dart';
+import 'features/capture_connection/presentation/capture_pairing_screen.dart';
 import 'features/home/presentation/home_screen.dart';
 import 'features/races/domain/race_repository.dart';
 import 'features/races/domain/race_participation_repository.dart';
@@ -59,6 +60,13 @@ class GranVolpePlusApp extends StatelessWidget {
             MaterialPageRoute<void>(
               builder: (_) =>
                   AthleteDirectoryScreen(repository: athleteRepository),
+            ),
+          );
+        },
+        onOpenCapturePairing: (context) {
+          Navigator.of(context).push(
+            MaterialPageRoute<void>(
+              builder: (_) => const CapturePairingScreen(),
             ),
           );
         },

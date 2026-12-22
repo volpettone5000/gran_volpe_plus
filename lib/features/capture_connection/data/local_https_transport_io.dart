@@ -72,6 +72,7 @@ LocalHttpsClient connectLocalHttps({
   final expectedFingerprint = _parseFingerprint(certificateSha256);
 
   final client = HttpClient(context: SecurityContext(withTrustedRoots: false))
+    ..connectionTimeout = localHttpsRequestTimeout
     ..badCertificateCallback = (certificate, host, actualPort) {
       if (host != address.address || actualPort != port) return false;
       return _constantTimeEquals(
@@ -122,10 +123,16 @@ class _IoLocalHttpsServer implements LocalHttpsServer {
   Future<void> _handleRequest(HttpRequest request) async {
     var responseStarted = false;
     try {
-      final authorization = request.headers.value(
-        HttpHeaders.authorizationHeader,
+      final authorization = await authorizer(
+        LocalTransportRequestContext(
+          method: request.method,
+          path: request.uri.path,
+          authorizationHeader: request.headers.value(
+            HttpHeaders.authorizationHeader,
+          ),
+        ),
       );
-      if (!await authorizer(authorization)) {
+      if (!authorization.allowed) {
         responseStarted = true;
         request.response.statusCode = HttpStatus.unauthorized;
         await request.response.close();
@@ -150,6 +157,7 @@ class _IoLocalHttpsServer implements LocalHttpsServer {
           path: request.uri.path,
           headers: headers,
           body: body,
+          authorizationContext: authorization.context,
         ),
       );
       if (response.body.length > _maximumMessageBytes) {
@@ -206,6 +214,7 @@ class _IoLocalHttpsClient implements LocalHttpsClient {
     required String path,
     Map<String, String> headers = const {},
     List<int> body = const [],
+    Duration? timeout,
   }) async {
     if (_closed) throw StateError('HTTPS client is closed.');
     if (!path.startsWith('/') || path.startsWith('//')) {
@@ -219,26 +228,59 @@ class _IoLocalHttpsClient implements LocalHttpsClient {
       );
     }
 
-    final request = await client.openUrl(
-      method,
-      Uri(scheme: 'https', host: address, port: port, path: path),
-    );
-    headers.forEach(request.headers.set);
-    request.add(body);
-    final response = await request.close();
-    final responseBody = await _readBounded(response);
-    if (responseBody == null) {
-      throw const FormatException('HTTPS response body is too large.');
+    final requestTimeout = timeout ?? localHttpsRequestTimeout;
+    if (requestTimeout <= Duration.zero) {
+      throw ArgumentError.value(
+        requestTimeout,
+        'timeout',
+        'Must be greater than zero.',
+      );
     }
-    final responseHeaders = <String, String>{};
-    response.headers.forEach((name, values) {
-      responseHeaders[name] = values.join(',');
-    });
-    return LocalTransportResponse(
-      statusCode: response.statusCode,
-      headers: responseHeaders,
-      body: responseBody,
-    );
+    final stopwatch = Stopwatch()..start();
+    Duration remainingTime() {
+      final remaining = requestTimeout - stopwatch.elapsed;
+      if (remaining <= Duration.zero) {
+        throw TimeoutException('The local HTTPS request timed out.');
+      }
+      return remaining;
+    }
+
+    HttpClientRequest? request;
+    try {
+      client.connectionTimeout = requestTimeout;
+      request = await client.openUrl(
+        method,
+        Uri(scheme: 'https', host: address, port: port, path: path),
+      );
+      headers.forEach(request.headers.set);
+      request.add(body);
+      final response = await request.close().timeout(remainingTime());
+      final responseBody = await _readBounded(response)
+          .timeout(remainingTime());
+      if (responseBody == null) {
+        throw const FormatException('HTTPS response body is too large.');
+      }
+      final responseHeaders = <String, String>{};
+      response.headers.forEach((name, values) {
+        responseHeaders[name] = values.join(',');
+      });
+      return LocalTransportResponse(
+        statusCode: response.statusCode,
+        headers: responseHeaders,
+        body: responseBody,
+      );
+    } on TimeoutException catch (error) {
+      request?.abort(error);
+      throw LocalHttpsTransportException(
+        'The local HTTPS request timed out.',
+        error,
+      );
+    } on IOException catch (error) {
+      throw LocalHttpsTransportException(
+        'The local HTTPS host could not be reached or verified.',
+        error,
+      );
+    }
   }
 
   @override
