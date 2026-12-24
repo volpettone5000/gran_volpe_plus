@@ -142,6 +142,20 @@ class SourceCredentialGrant {
   final String _credentialDigest;
 }
 
+class CaptureTransferGrant {
+  const CaptureTransferGrant._(
+    this._sessionId,
+    this._sourceId,
+    this._credentialDigest,
+  );
+
+  final String _sessionId;
+  final String _sourceId;
+  final String _credentialDigest;
+
+  String get sourceId => _sourceId;
+}
+
 class PairingStatusGrant {
   const PairingStatusGrant._(
     this._sessionId,
@@ -295,6 +309,35 @@ class CaptureSession {
     final sourceId = _sourceIdByCredentialDigest[_digest(credential)];
     if (sourceId == null || !_sources.containsKey(sourceId)) return null;
     return SourceCredentialGrant._(sessionId, sourceId, _digest(credential));
+  }
+
+  CaptureTransferGrant? authorizeCaptureTransfer(String credential) {
+    final sourceGrant = authorizeSourceCredential(credential);
+    if (sourceGrant == null) return null;
+    final source = _sources[sourceGrant._sourceId];
+    if (source?.captureTransferGranted != true) return null;
+    return CaptureTransferGrant._(
+      sourceGrant._sessionId,
+      sourceGrant._sourceId,
+      sourceGrant._credentialDigest,
+    );
+  }
+
+  bool isCaptureTransferGrantActive(CaptureTransferGrant grant) {
+    if (_isTerminated || grant._sessionId != sessionId) return false;
+    final source = _sources[grant._sourceId];
+    return source != null &&
+        source.captureTransferGranted &&
+        source.credentialDigest == grant._credentialDigest;
+  }
+
+  /// Revokes only image-transfer permission while preserving source
+  /// authentication and heartbeat for this active session.
+  bool revokeCaptureTransferGrant(String sourceId) {
+    final source = _sources[sourceId];
+    if (_isTerminated || source == null) return false;
+    source.captureTransferGranted = false;
+    return true;
   }
 
   Future<PairingRequestOutcome> requestPairing({
@@ -598,5 +641,6 @@ class _SourceRecord {
 
   final String sourceId;
   final String credentialDigest;
+  bool captureTransferGranted = true;
   Duration? lastHeartbeatElapsed;
 }

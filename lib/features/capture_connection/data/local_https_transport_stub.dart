@@ -4,6 +4,10 @@ Future<LocalHttpsServer> bindLocalHttps({
   required String ipv4Address,
   required LocalRequestAuthorizer authorizer,
   required LocalRequestHandler handler,
+  LocalStreamingRequestHandler? streamingHandler,
+  int maximumStreamingRequestBytes = 64 * 1024 * 1024,
+  int maximumConcurrentStreamingRequests = 2,
+  Duration streamingIdleTimeout = localHttpsUploadIdleTimeout,
 }) {
   throw UnsupportedError('Local HTTPS transport is unavailable on Web.');
 }

@@ -6,6 +6,13 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 import 'package:qr_flutter/qr_flutter.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 
+import '../../capture_media/application/capture_performance_diagnostics.dart';
+import '../../capture_media/data/capture_outbox_store.dart';
+import '../../capture_media/data/capture_inbox_store.dart';
+import '../../capture_media/data/local_camera_capture_source.dart';
+import '../../capture_media/data/outbox_capture_archive.dart';
+import '../../capture_media/presentation/capture_camera_screen.dart';
+import '../application/capture_image_transfer_client.dart';
 import '../application/capture_pairing_host_coordinator.dart';
 import '../application/capture_session_client.dart';
 import '../application/pairing_qr_payload.dart';
@@ -21,10 +28,14 @@ class CapturePairingScreen extends StatefulWidget {
     super.key,
     this.hostCoordinator,
     this.hostWakelockToggle,
+    this.captureInboxStore,
+    this.captureOutboxStore,
   });
 
   final CapturePairingHostCoordinator? hostCoordinator;
   final HostWakelockToggle? hostWakelockToggle;
+  final CaptureInboxStore? captureInboxStore;
+  final CaptureOutboxStore? captureOutboxStore;
 
   @override
   State<CapturePairingScreen> createState() => _CapturePairingScreenState();
@@ -46,11 +57,17 @@ class _CapturePairingScreenState extends State<CapturePairingScreen>
   bool _scanHandled = false;
   bool _retryableClientError = false;
   bool _hostWakelockEnabled = false;
+  String? _previewCaptureId;
+  bool _hostPreviewReported = false;
 
   @override
   void initState() {
     super.initState();
-    _host = widget.hostCoordinator ?? createCapturePairingHostCoordinator();
+    _host =
+        widget.hostCoordinator ??
+        createCapturePairingHostCoordinator(
+          inboxStore: widget.captureInboxStore,
+        );
     WidgetsBinding.instance.addObserver(this);
   }
 
@@ -472,7 +489,7 @@ class _CapturePairingScreenState extends State<CapturePairingScreen>
                     : Icons.link_off,
               ),
               title: Text(source.sourceId),
-              subtitle: Text(source.status.name),
+              subtitle: Text(_sourceStatusText(source.status)),
             ),
         ],
         const SizedBox(height: 24),
@@ -480,7 +497,84 @@ class _CapturePairingScreenState extends State<CapturePairingScreen>
           onPressed: _busy ? null : _stopHost,
           child: const Text('Termina sessione'),
         ),
+        const SizedBox(height: 20),
+        const CapturePerformancePanel(),
+        const SizedBox(height: 20),
+        _buildInboxPreview(),
       ],
+    );
+  }
+
+  Widget _buildInboxPreview() {
+    final inbox = widget.captureInboxStore;
+    if (inbox == null) {
+      return const Text(
+        'Archivio inbox non disponibile su questo dispositivo.',
+      );
+    }
+    return FutureBuilder(
+      future: inbox.entries(),
+      builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Text('Lettura inbox non riuscita: ${snapshot.error}');
+        }
+        if (!snapshot.hasData) {
+          return const LinearProgressIndicator();
+        }
+        final entries = snapshot.data!;
+        final latest = entries.isEmpty ? null : entries.last;
+        if (latest?.metadata.captureId.value != _previewCaptureId) {
+          _previewCaptureId = latest?.metadata.captureId.value;
+          _hostPreviewReported = false;
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Fotografie ricevute: ${entries.length}',
+              style: Theme.of(context).textTheme.titleMedium,
+            ),
+            const SizedBox(height: 8),
+            if (latest == null)
+              const Text('Nessuna fotografia ricevuta.')
+            else ...[
+              Text('Ultima: ${latest.metadata.captureId.value}'),
+              const SizedBox(height: 8),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(12),
+                child: SizedBox(
+                  height: 240,
+                  child: Image.file(
+                    latest.file,
+                    fit: BoxFit.contain,
+                    cacheWidth:
+                        (MediaQuery.sizeOf(context).width *
+                                MediaQuery.devicePixelRatioOf(context))
+                            .round(),
+                    cacheHeight: (240 * MediaQuery.devicePixelRatioOf(context))
+                        .round(),
+                    filterQuality: FilterQuality.medium,
+                    frameBuilder: (context, child, frame, loadedSync) {
+                      if ((frame != null || loadedSync) &&
+                          !_hostPreviewReported) {
+                        _hostPreviewReported = true;
+                        CapturePerformanceDiagnostics.instance.recordSinceMark(
+                          'host_preview_available_ms',
+                          'host_persisted',
+                        );
+                      }
+                      return child;
+                    },
+                    errorBuilder: (_, _, _) => const Center(
+                      child: Text('Immagine archiviata non disponibile.'),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ],
+        );
+      },
     );
   }
 
@@ -668,11 +762,18 @@ class _CapturePairingScreenState extends State<CapturePairingScreen>
               onPressed: _busy ? null : _retryPairing,
               child: const Text('Riprova'),
             ),
-          if (_clientStatus == SessionClientStatus.connected)
+          if (_clientStatus == SessionClientStatus.connected) ...[
+            if (widget.captureOutboxStore != null)
+              FilledButton.icon(
+                onPressed: _busy ? null : () => _openCameraForTransfer(client),
+                icon: const Icon(Icons.camera_alt),
+                label: const Text('Scatta e invia una fotografia'),
+              ),
             OutlinedButton(
               onPressed: _resetClient,
               child: const Text('Disconnetti'),
             ),
+          ],
           if (_clientStatus == SessionClientStatus.pairingRejected ||
               _clientStatus == SessionClientStatus.pairingExpired ||
               _clientStatus == SessionClientStatus.sessionEnded)
@@ -712,4 +813,41 @@ class _CapturePairingScreenState extends State<CapturePairingScreen>
     SessionClientStatus.sessionEnded => 'Sessione terminata',
     SessionClientStatus.stopped => 'Connessione arrestata',
   };
+
+  String _sourceStatusText(SourceConnectionStatus status) => switch (status) {
+    SourceConnectionStatus.awaitingHeartbeat => 'In attesa del primo segnale',
+    SourceConnectionStatus.connected => 'Connesso',
+    SourceConnectionStatus.disconnected => 'Disconnesso',
+  };
+
+  Future<void> _openCameraForTransfer(CaptureSessionClient client) async {
+    final store = widget.captureOutboxStore;
+    final binding = client.transferBinding;
+    if (store == null ||
+        binding == null ||
+        !client.isTransferBindingActive(binding)) {
+      return;
+    }
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => CaptureCameraScreen(
+          sourceFactory: (profile) async {
+            final deviceId = await store.getOrCreateDeviceId();
+            return LocalCameraCaptureSource(
+              deviceId: deviceId,
+              metadataFactory: store.createMetadataForFile,
+              photoProfile: profile,
+            );
+          },
+          archive: OutboxCaptureArchive(store: store),
+          photoFileLookup: store.originalFile,
+          transferClient: CaptureImageTransferClient(
+            outbox: store,
+            session: client,
+          ),
+          photoProfileStore: store,
+        ),
+      ),
+    );
+  }
 }

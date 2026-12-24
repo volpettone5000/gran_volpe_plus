@@ -9,12 +9,14 @@ class HomeScreen extends StatelessWidget {
     this.onOpenArchive,
     this.onOpenAthletes,
     this.onOpenCapturePairing,
+    this.onOpenCaptureCamera,
   });
 
   final ValueChanged<BuildContext>? onCreateRace;
   final ValueChanged<BuildContext>? onOpenArchive;
   final ValueChanged<BuildContext>? onOpenAthletes;
   final ValueChanged<BuildContext>? onOpenCapturePairing;
+  final ValueChanged<BuildContext>? onOpenCaptureCamera;
 
   @override
   Widget build(BuildContext context) {
@@ -77,6 +79,9 @@ class HomeScreen extends StatelessWidget {
                         onOpenCapturePairing: onOpenCapturePairing == null
                             ? null
                             : () => onOpenCapturePairing!(context),
+                        onOpenCaptureCamera: onOpenCaptureCamera == null
+                            ? null
+                            : () => onOpenCaptureCamera!(context),
                       ),
                     ],
                   ),
@@ -251,11 +256,13 @@ class _SectionsGrid extends StatelessWidget {
     required this.onOpenArchive,
     required this.onOpenAthletes,
     required this.onOpenCapturePairing,
+    required this.onOpenCaptureCamera,
   });
 
   final VoidCallback? onOpenArchive;
   final VoidCallback? onOpenAthletes;
   final VoidCallback? onOpenCapturePairing;
+  final VoidCallback? onOpenCaptureCamera;
 
   @override
   Widget build(BuildContext context) {
@@ -293,6 +300,13 @@ class _SectionsGrid extends StatelessWidget {
             description: 'Associa un dispositivo sulla rete Wi-Fi.',
             onTap: onOpenCapturePairing,
           ),
+          if (onOpenCaptureCamera != null)
+            _SectionCard(
+              icon: Icons.camera_alt_outlined,
+              title: 'Acquisizione immagini',
+              description: 'Scatta e archivia fotografie.',
+              onTap: onOpenCaptureCamera,
+            ),
         ];
         final rows = <Widget>[];
         for (var start = 0; start < cards.length; start += columns) {

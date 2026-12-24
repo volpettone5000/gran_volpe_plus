@@ -46,3 +46,20 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Gran Volpe Plus - Build e spike
+/dist/
+**/.gradle-home/
+**/.gradle/
+**/.kotlin/
+**/build/
+**/local.properties
+**/.idea/
+*.apk
+*.aab
+*.jks
+*.keystore
+**/key.properties
+/utput === CONTROLLO DIFF ===
+
+**/.user-home/

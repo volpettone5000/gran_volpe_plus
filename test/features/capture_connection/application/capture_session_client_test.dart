@@ -550,6 +550,25 @@ class _DropFirstResponseTransport implements LocalHttpsClient {
   }
 
   @override
+  Future<LocalTransportResponse> sendStream({
+    required String method,
+    required String path,
+    required Map<String, String> headers,
+    required int contentLength,
+    required Stream<List<int>> body,
+    Duration? timeout,
+    Future<void>? cancellation,
+  }) => _inner.sendStream(
+    method: method,
+    path: path,
+    headers: headers,
+    contentLength: contentLength,
+    body: body,
+    timeout: timeout,
+    cancellation: cancellation,
+  );
+
+  @override
   void close() => _inner.close();
 }
 
@@ -645,6 +664,21 @@ class _MemoryTransport implements LocalHttpsClient {
       activeHeartbeatRequests--;
     }
   }
+
+  @override
+  Future<LocalTransportResponse> sendStream({
+    required String method,
+    required String path,
+    required Map<String, String> headers,
+    required int contentLength,
+    required Stream<List<int>> body,
+    Duration? timeout,
+    Future<void>? cancellation,
+  }) async => LocalTransportResponse(
+    statusCode: 501,
+    headers: const {},
+    body: const [],
+  );
 
   @override
   void close() {

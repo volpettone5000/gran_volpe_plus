@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "com.example.gran_volpe_plus"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 37
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -16,7 +16,14 @@ android {
 
     defaultConfig {
         // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.example.gran_volpe_plus"
+        val cameraStreamSpikeTarget = providers.gradleProperty("target").orNull
+            ?.replace('\\', '/')
+            ?.endsWith("tool/camera_stream_spike_app.dart") == true
+        applicationId = if (cameraStreamSpikeTarget) {
+            "com.example.gran_volpe_plus.camera_stream_spike"
+        } else {
+            "com.example.gran_volpe_plus"
+        }
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdk = flutter.minSdkVersion

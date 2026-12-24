@@ -93,7 +93,12 @@ void main() {
       expect(passages.map((row) => row['race_athlete_id']), [31, 31]);
       expect(passages.map((row) => row['source']), ['manual', 'manual']);
       expect(foreignKeyViolations, isEmpty);
-      expect(schemaVersion.single['user_version'], 5);
+      expect(schemaVersion.single['user_version'], 9);
+      expect(
+        (await migrated.query('capture_camera_settings'))
+            .single['photo_profile'],
+        'standard',
+      );
       expect(foreignKeysEnabled.single['foreign_keys'], 1);
 
       await migrated.update(
@@ -127,6 +132,46 @@ void main() {
         hasLength(2),
       );
       expect(await migrated.rawQuery('PRAGMA foreign_key_check'), isEmpty);
+
+      await migrated.close();
+      await directory.delete(recursive: true);
+    },
+  );
+
+  test(
+    'v8 migration adds the default photographic profile and preserves data',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'race_migration_v8_',
+      );
+      final databasePath = path.join(directory.path, 'legacy_v8.db');
+      final v8 = await databaseFactory.openDatabase(
+        databasePath,
+        options: OpenDatabaseOptions(
+          version: 8,
+          onCreate: (database, version) async {
+            await database.execute(
+              'CREATE TABLE migration_marker (id INTEGER PRIMARY KEY, value TEXT NOT NULL)',
+            );
+          },
+        ),
+      );
+      await v8.insert('migration_marker', {'id': 42, 'value': 'kept'});
+      await v8.close();
+
+      final migrated = await RaceDatabase().open(databasePath: databasePath);
+      expect(await migrated.query('migration_marker'), [
+        {'id': 42, 'value': 'kept'},
+      ]);
+      expect(
+        (await migrated.query('capture_camera_settings'))
+            .single['photo_profile'],
+        'standard',
+      );
+      expect(
+        (await migrated.rawQuery('PRAGMA user_version')).single['user_version'],
+        9,
+      );
 
       await migrated.close();
       await directory.delete(recursive: true);
@@ -178,7 +223,7 @@ void main() {
       expect(await migrated.rawQuery('PRAGMA foreign_key_check'), isEmpty);
       expect(
         (await migrated.rawQuery('PRAGMA user_version')).single['user_version'],
-        5,
+        9,
       );
 
       await migrated.close();
@@ -187,6 +232,7 @@ void main() {
   );
   _registerV3MigrationTest();
   _registerV4MigrationTest();
+  _registerV5MigrationTest();
 }
 
 Future<void> _createV2Schema(Database database, int version) async {
@@ -300,7 +346,7 @@ void _registerV3MigrationTest() {
       expect(await migrated.rawQuery('PRAGMA foreign_key_check'), isEmpty);
       expect(
         (await migrated.rawQuery('PRAGMA user_version')).single['user_version'],
-        5,
+        9,
       );
 
       await migrated.close();
@@ -387,9 +433,183 @@ void _registerV4MigrationTest() {
       expect(await migrated.rawQuery('PRAGMA foreign_key_check'), isEmpty);
       expect(
         (await migrated.rawQuery('PRAGMA user_version')).single['user_version'],
-        5,
+        9,
       );
 
+      await migrated.close();
+      await directory.delete(recursive: true);
+    },
+  );
+}
+
+void _registerV5MigrationTest() {
+  test(
+    'v5 migration preserves records and adds capture storage and inbox',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'race_migration_v5_',
+      );
+      final databasePath = path.join(directory.path, 'legacy_v5.db');
+      final v5 = await databaseFactory.openDatabase(
+        databasePath,
+        options: OpenDatabaseOptions(
+          version: 5,
+          onCreate: (database, version) async {
+            await database.execute('''
+              CREATE TABLE existing_records (
+                id INTEGER PRIMARY KEY,
+                value TEXT NOT NULL
+              )
+            ''');
+            await database.insert('existing_records', {
+              'id': 42,
+              'value': 'preserve-me',
+            });
+          },
+        ),
+      );
+      await v5.close();
+
+      final migrated = await RaceDatabase().open(databasePath: databasePath);
+      final record = (await migrated.query('existing_records')).single;
+      final tables = await migrated.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'table'",
+      );
+
+      expect(record, {'id': 42, 'value': 'preserve-me'});
+      expect(
+        tables.map((row) => row['name']),
+        containsAll([
+          'capture_device_identity',
+          'capture_storage_settings',
+          'capture_outbox',
+          'capture_inbox_settings',
+          'capture_inbox',
+          'capture_source_identity',
+        ]),
+      );
+      expect(
+        (await migrated.rawQuery('PRAGMA user_version')).single['user_version'],
+        9,
+      );
+      expect(await migrated.rawQuery('PRAGMA foreign_key_check'), isEmpty);
+
+      await migrated.close();
+      await directory.delete(recursive: true);
+    },
+  );
+
+  test(
+    'v6 migration preserves all existing records and adds inbox tables',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'race_migration_v6_',
+      );
+      final databasePath = path.join(directory.path, 'legacy_v6.db');
+      final v6 = await databaseFactory.openDatabase(
+        databasePath,
+        options: OpenDatabaseOptions(
+          version: 6,
+          onCreate: (database, version) async {
+            await database.execute('''
+            CREATE TABLE existing_records (
+              id INTEGER PRIMARY KEY,
+              value TEXT NOT NULL
+            )
+          ''');
+            await database.insert('existing_records', {
+              'id': 42,
+              'value': 'keep',
+            });
+            await database.execute('''
+            CREATE TABLE capture_device_identity (
+              singleton_id INTEGER PRIMARY KEY,
+              device_id TEXT NOT NULL UNIQUE,
+              created_at TEXT NOT NULL,
+              next_sequence INTEGER NOT NULL
+            )
+          ''');
+          },
+        ),
+      );
+      await v6.close();
+
+      final migrated = await RaceDatabase().open(databasePath: databasePath);
+      expect(await migrated.query('existing_records'), [
+        {'id': 42, 'value': 'keep'},
+      ]);
+      final tables = await migrated.rawQuery(
+        "SELECT name FROM sqlite_master WHERE type = 'table'",
+      );
+      expect(tables.map((row) => row['name']), contains('capture_inbox'));
+      expect(
+        (await migrated.rawQuery('PRAGMA user_version')).single['user_version'],
+        9,
+      );
+      await migrated.close();
+      await directory.delete(recursive: true);
+    },
+  );
+
+  test(
+    'v7 migration adds source identity binding without changing inbox rows',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'race_migration_v7_',
+      );
+      final databasePath = path.join(directory.path, 'legacy_v7.db');
+      final v7 = await databaseFactory.openDatabase(
+        databasePath,
+        options: OpenDatabaseOptions(
+          version: 7,
+          onCreate: (database, version) async {
+            await database.execute('''
+            CREATE TABLE capture_inbox (
+              capture_id TEXT PRIMARY KEY NOT NULL,
+              authenticated_source_id TEXT NOT NULL,
+              declared_device_id TEXT NOT NULL,
+              created_at TEXT NOT NULL
+            )
+          ''');
+            await database.insert('capture_inbox', {
+              'capture_id': 'capture-kept',
+              'authenticated_source_id': 'source-kept',
+              'declared_device_id': 'device-kept',
+              'created_at': '2026-12-22T12:00:00.000Z',
+            });
+          },
+        ),
+      );
+      await v7.close();
+
+      final migrated = await RaceDatabase().open(databasePath: databasePath);
+      expect(await migrated.query('capture_inbox'), [
+        {
+          'capture_id': 'capture-kept',
+          'authenticated_source_id': 'source-kept',
+          'declared_device_id': 'device-kept',
+          'created_at': '2026-12-22T12:00:00.000Z',
+        },
+      ]);
+      expect(await migrated.query('capture_source_identity'), [
+        {
+          'authenticated_source_id': 'source-kept',
+          'device_id': 'device-kept',
+          'bound_at': '2026-12-22T12:00:00.000Z',
+        },
+      ]);
+      expect(
+        (await migrated.query(
+          'sqlite_master',
+          where: 'name = ?',
+          whereArgs: ['capture_source_identity'],
+        )),
+        hasLength(1),
+      );
+      expect(
+        (await migrated.rawQuery('PRAGMA user_version')).single['user_version'],
+        9,
+      );
       await migrated.close();
       await directory.delete(recursive: true);
     },

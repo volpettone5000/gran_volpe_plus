@@ -1,8 +1,10 @@
+import '../../capture_media/data/capture_inbox_store.dart';
 import '../domain/capture_session.dart';
 import 'capture_pairing_host_contract.dart';
 
-CapturePairingHostCoordinator createCapturePairingHostCoordinator() =>
-    _StubCapturePairingHostCoordinator();
+CapturePairingHostCoordinator createCapturePairingHostCoordinator({
+  CaptureInboxStore? inboxStore,
+}) => _StubCapturePairingHostCoordinator();
 
 class _StubCapturePairingHostCoordinator
     implements CapturePairingHostCoordinator {

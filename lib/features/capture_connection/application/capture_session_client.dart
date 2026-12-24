@@ -3,6 +3,7 @@ import 'dart:convert';
 
 import 'package:connectivity_plus/connectivity_plus.dart';
 
+import '../../capture_media/domain/capture_contracts.dart';
 import '../data/local_https_transport.dart';
 import '../domain/capture_session.dart';
 import 'capture_session_routes.dart';
@@ -107,6 +108,48 @@ class CaptureSessionClient {
   String? get sourceId => _sourceId;
   SessionClientStatus get status => _status;
   String get comparisonCode => _comparisonCode;
+
+  CaptureSessionBinding? get transferBinding {
+    final source = _sourceId;
+    if (_closed || source == null || _sourceCredential == null) return null;
+    return CaptureSessionBinding(sessionId: sessionId, sourceId: source);
+  }
+
+  bool isTransferBindingActive(CaptureSessionBinding binding) {
+    final active = transferBinding;
+    return active != null &&
+        active.sessionId == binding.sessionId &&
+        active.sourceId == binding.sourceId;
+  }
+
+  Future<LocalTransportResponse> sendCaptureBinary({
+    required CaptureMetadata metadata,
+    CapturePhotoProfile photoProfile = CapturePhotoProfile.standard,
+    required Stream<List<int>> body,
+    Future<void>? cancellation,
+  }) {
+    final credential = _sourceCredential;
+    if (_closed || credential == null || _sourceId == null) {
+      throw StateError('La sessione di trasferimento non è attiva.');
+    }
+    return transport.sendStream(
+      method: 'PUT',
+      path: '$captureUploadPrefix${metadata.captureId.value}',
+      headers: {
+        'authorization': 'Bearer $credential',
+        'content-type': metadata.mimeType,
+        'x-capture-device-id': metadata.deviceId.value,
+        'x-capture-sequence': metadata.sequence.toString(),
+        'x-captured-at': metadata.capturedAt.toIso8601String(),
+        'x-capture-sha256': metadata.sha256,
+        'x-capture-profile': photoProfile.storageValue,
+      },
+      contentLength: metadata.byteLength,
+      body: body,
+      timeout: localHttpsUploadTimeout,
+      cancellation: cancellation,
+    );
+  }
 
   Future<SessionPairingResult> pair({
     void Function(SessionClientStatus status)? onStatusChanged,

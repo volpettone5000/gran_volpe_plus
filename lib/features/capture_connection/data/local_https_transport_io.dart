@@ -14,7 +14,32 @@ Future<LocalHttpsServer> bindLocalHttps({
   required String ipv4Address,
   required LocalRequestAuthorizer authorizer,
   required LocalRequestHandler handler,
+  LocalStreamingRequestHandler? streamingHandler,
+  int maximumStreamingRequestBytes = 64 * 1024 * 1024,
+  int maximumConcurrentStreamingRequests = 2,
+  Duration streamingIdleTimeout = localHttpsUploadIdleTimeout,
 }) async {
+  if (maximumStreamingRequestBytes <= 0) {
+    throw ArgumentError.value(
+      maximumStreamingRequestBytes,
+      'maximumStreamingRequestBytes',
+      'Must be positive.',
+    );
+  }
+  if (maximumConcurrentStreamingRequests <= 0) {
+    throw ArgumentError.value(
+      maximumConcurrentStreamingRequests,
+      'maximumConcurrentStreamingRequests',
+      'Must be positive.',
+    );
+  }
+  if (streamingIdleTimeout <= Duration.zero) {
+    throw ArgumentError.value(
+      streamingIdleTimeout,
+      'streamingIdleTimeout',
+      'Must be greater than zero.',
+    );
+  }
   final address = InternetAddress.tryParse(ipv4Address);
   if (address == null ||
       address.type != InternetAddressType.IPv4 ||
@@ -46,6 +71,10 @@ Future<LocalHttpsServer> bindLocalHttps({
     server: server,
     authorizer: authorizer,
     handler: handler,
+    streamingHandler: streamingHandler,
+    maximumStreamingRequestBytes: maximumStreamingRequestBytes,
+    maximumConcurrentStreamingRequests: maximumConcurrentStreamingRequests,
+    streamingIdleTimeout: streamingIdleTimeout,
     fingerprint: identity.fingerprintSha256,
     sanIps: _extractSanIps(identity.subjectAltNameText),
   );
@@ -92,6 +121,10 @@ class _IoLocalHttpsServer implements LocalHttpsServer {
     required this.server,
     required this.authorizer,
     required this.handler,
+    required this.streamingHandler,
+    required this.maximumStreamingRequestBytes,
+    required this.maximumConcurrentStreamingRequests,
+    required this.streamingIdleTimeout,
     required this.fingerprint,
     required this.sanIps,
   }) {
@@ -103,10 +136,15 @@ class _IoLocalHttpsServer implements LocalHttpsServer {
   final HttpServer server;
   final LocalRequestAuthorizer authorizer;
   final LocalRequestHandler handler;
+  final LocalStreamingRequestHandler? streamingHandler;
+  final int maximumStreamingRequestBytes;
+  final int maximumConcurrentStreamingRequests;
+  final Duration streamingIdleTimeout;
   final String fingerprint;
   final List<String> sanIps;
   late final StreamSubscription<HttpRequest> _requests;
   bool _closed = false;
+  int _activeStreamingRequests = 0;
 
   @override
   String get bindAddress => server.address.address;
@@ -123,6 +161,10 @@ class _IoLocalHttpsServer implements LocalHttpsServer {
   Future<void> _handleRequest(HttpRequest request) async {
     var responseStarted = false;
     try {
+      final headers = _requestHeaders(request.headers);
+      final contentLength = request.contentLength < 0
+          ? null
+          : request.contentLength;
       final authorization = await authorizer(
         LocalTransportRequestContext(
           method: request.method,
@@ -130,12 +172,58 @@ class _IoLocalHttpsServer implements LocalHttpsServer {
           authorizationHeader: request.headers.value(
             HttpHeaders.authorizationHeader,
           ),
+          headers: headers,
+          contentLength: contentLength,
         ),
       );
       if (!authorization.allowed) {
         responseStarted = true;
-        request.response.statusCode = HttpStatus.unauthorized;
+        request.response.statusCode = authorization.statusCode;
         await request.response.close();
+        return;
+      }
+      if (authorization.streamBody) {
+        if (_activeStreamingRequests >= maximumConcurrentStreamingRequests) {
+          responseStarted = true;
+          request.response.statusCode = HttpStatus.serviceUnavailable;
+          await request.response.close();
+          return;
+        }
+        final streamHandler = streamingHandler;
+        if (streamHandler == null) {
+          responseStarted = true;
+          request.response.statusCode = HttpStatus.serviceUnavailable;
+          await request.response.close();
+          return;
+        }
+        if (contentLength != null &&
+            contentLength > maximumStreamingRequestBytes) {
+          responseStarted = true;
+          request.response.statusCode = _bodyTooLargeStatus;
+          await request.response.close();
+          return;
+        }
+        _activeStreamingRequests++;
+        try {
+          final response = await streamHandler(
+            LocalTransportStreamRequest(
+              method: request.method,
+              path: request.uri.path,
+              headers: _requestHeaders(
+                request.headers,
+                includeAuthorization: false,
+              ),
+              contentLength: contentLength,
+              body: request.timeout(streamingIdleTimeout),
+              authorizationContext: authorization.context,
+            ),
+          );
+          responseStarted = true;
+          _writeResponse(request.response, response);
+          await request.response.close();
+        } finally {
+          _activeStreamingRequests--;
+        }
         return;
       }
       final body = await _readBounded(request);
@@ -145,17 +233,14 @@ class _IoLocalHttpsServer implements LocalHttpsServer {
         await request.response.close();
         return;
       }
-      final headers = <String, String>{};
-      request.headers.forEach((name, values) {
-        if (name.toLowerCase() != HttpHeaders.authorizationHeader) {
-          headers[name] = values.join(',');
-        }
-      });
       final response = await handler(
         LocalTransportRequest(
           method: request.method,
           path: request.uri.path,
-          headers: headers,
+          headers: _requestHeaders(
+            request.headers,
+            includeAuthorization: false,
+          ),
           body: body,
           authorizationContext: authorization.context,
         ),
@@ -170,9 +255,7 @@ class _IoLocalHttpsServer implements LocalHttpsServer {
         return;
       }
       responseStarted = true;
-      request.response.statusCode = response.statusCode;
-      response.headers.forEach(request.response.headers.set);
-      request.response.add(response.body);
+      _writeResponse(request.response, response);
       await request.response.close();
     } on Exception {
       if (!responseStarted) {
@@ -194,6 +277,26 @@ class _IoLocalHttpsServer implements LocalHttpsServer {
     await _requests.cancel();
     await server.close(force: true);
   }
+}
+
+Map<String, String> _requestHeaders(
+  HttpHeaders headers, {
+  bool includeAuthorization = true,
+}) {
+  final values = <String, String>{};
+  headers.forEach((name, entries) {
+    if (includeAuthorization ||
+        name.toLowerCase() != HttpHeaders.authorizationHeader) {
+      values[name] = entries.join(',');
+    }
+  });
+  return values;
+}
+
+void _writeResponse(HttpResponse target, LocalTransportResponse response) {
+  target.statusCode = response.statusCode;
+  response.headers.forEach(target.headers.set);
+  target.add(response.body);
 }
 
 class _IoLocalHttpsClient implements LocalHttpsClient {
@@ -280,6 +383,94 @@ class _IoLocalHttpsClient implements LocalHttpsClient {
         'The local HTTPS host could not be reached or verified.',
         error,
       );
+    }
+  }
+
+  @override
+  Future<LocalTransportResponse> sendStream({
+    required String method,
+    required String path,
+    required Map<String, String> headers,
+    required int contentLength,
+    required Stream<List<int>> body,
+    Duration? timeout,
+    Future<void>? cancellation,
+  }) async {
+    if (_closed) throw StateError('HTTPS client is closed.');
+    if (!path.startsWith('/') || path.startsWith('//')) {
+      throw ArgumentError.value(path, 'path', 'An absolute path is required.');
+    }
+    if (contentLength <= 0) {
+      throw ArgumentError.value(
+        contentLength,
+        'contentLength',
+        'Must be positive.',
+      );
+    }
+
+    final requestTimeout = timeout ?? localHttpsUploadTimeout;
+    if (requestTimeout <= Duration.zero) {
+      throw ArgumentError.value(requestTimeout, 'timeout', 'Must be positive.');
+    }
+    HttpClientRequest? request;
+    Timer? timeoutTimer;
+    var timedOut = false;
+    var cancelled = false;
+    cancellation?.then((_) {
+      cancelled = true;
+      request?.abort(const LocalHttpsRequestCancelled());
+    });
+    try {
+      client.connectionTimeout = requestTimeout;
+      timeoutTimer = Timer(requestTimeout, () {
+        timedOut = true;
+        request?.abort(TimeoutException('The local HTTPS upload timed out.'));
+      });
+      request = await client.openUrl(
+        method,
+        Uri(scheme: 'https', host: address, port: port, path: path),
+      );
+      if (cancelled) {
+        request.abort(const LocalHttpsRequestCancelled());
+        throw const LocalHttpsRequestCancelled();
+      }
+      request.contentLength = contentLength;
+      headers.forEach(request.headers.set);
+
+      await request.addStream(body);
+      if (cancelled) throw const LocalHttpsRequestCancelled();
+      final response = await request.close();
+      final responseBody = await _readBounded(response);
+      if (responseBody == null) {
+        throw const FormatException('HTTPS response body is too large.');
+      }
+      final responseHeaders = <String, String>{};
+      response.headers.forEach((name, values) {
+        responseHeaders[name] = values.join(',');
+      });
+      return LocalTransportResponse(
+        statusCode: response.statusCode,
+        headers: responseHeaders,
+        body: responseBody,
+      );
+    } on Object catch (error) {
+      if (cancelled) throw const LocalHttpsRequestCancelled();
+      if (timedOut) {
+        throw LocalHttpsTransportException(
+          'The local HTTPS upload timed out.',
+          TimeoutException('The local HTTPS upload timed out.'),
+        );
+      }
+      if (error is LocalHttpsRequestCancelled) rethrow;
+      if (error is IOException) {
+        throw LocalHttpsTransportException(
+          'The local HTTPS host could not be reached or verified.',
+          error,
+        );
+      }
+      rethrow;
+    } finally {
+      timeoutTimer?.cancel();
     }
   }
 

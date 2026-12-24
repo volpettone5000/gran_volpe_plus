@@ -2,15 +2,20 @@ import 'dart:io';
 
 import 'package:openssl3/openssl3.dart' as openssl;
 
+import '../../capture_media/data/capture_inbox_store.dart';
 import '../domain/capture_session.dart';
 import 'capture_pairing_host_contract.dart';
 import 'capture_session_http_service.dart';
 
-CapturePairingHostCoordinator createCapturePairingHostCoordinator() =>
-    _IoCapturePairingHostCoordinator();
+CapturePairingHostCoordinator createCapturePairingHostCoordinator({
+  CaptureInboxStore? inboxStore,
+}) => _IoCapturePairingHostCoordinator(inboxStore);
 
 class _IoCapturePairingHostCoordinator
     implements CapturePairingHostCoordinator {
+  _IoCapturePairingHostCoordinator(this._inboxStore);
+
+  final CaptureInboxStore? _inboxStore;
   CaptureSession? _session;
   CaptureSessionHost? _host;
   PairingOffer? _offer;
@@ -46,6 +51,7 @@ class _IoCapturePairingHostCoordinator
       host = await CaptureSessionHost.bind(
         session: started.session,
         ipv4Address: ipv4Address,
+        captureInboxStore: _inboxStore,
       );
     } on ArgumentError catch (error) {
       throw CapturePairingHostException(

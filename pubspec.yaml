@@ -43,6 +43,10 @@ dependencies:
   mobile_scanner: ^7.5.1
   wakelock_plus: ^1.8.2
   connectivity_plus: ^7.3.2
+  path_provider: ^2.1.7
+  camera: ^0.12.2
+  image: ^4.3.0
+  permission_handler: ^13.1.1
 
 dev_dependencies:
   flutter_test:

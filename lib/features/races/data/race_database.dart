@@ -5,7 +5,7 @@ import 'package:sqflite/sqflite.dart';
 
 class RaceDatabase {
   static const databaseName = 'gran_volpe_plus.db';
-  static const schemaVersion = 5;
+  static const schemaVersion = 9;
 
   Future<Database> open({String? databasePath}) async {
     final resolvedPath =
@@ -38,6 +38,10 @@ class RaceDatabase {
     await _createPassagesTable(database, 'race_passages', 'race_athletes');
     await _createPassageCorrectionsTable(database);
     await _createPassageAttributionCorrectionsTable(database);
+    await _createCaptureStorageTables(database);
+    await _createCaptureInboxTables(database);
+    await _createCaptureSourceIdentityTable(database);
+    await _createCaptureCameraSettingsTable(database);
     await _createIndexes(database);
   }
 
@@ -58,6 +62,57 @@ class RaceDatabase {
     if (oldVersion < 5) {
       await _migrateV4ToV5(database);
     }
+    if (oldVersion < 6) {
+      await _migrateV5ToV6(database);
+    }
+    if (oldVersion < 7) {
+      await _migrateV6ToV7(database);
+    }
+    if (oldVersion < 8) {
+      await _migrateV7ToV8(database);
+    }
+    if (oldVersion < 9) {
+      await _createCaptureCameraSettingsTable(database);
+    }
+  }
+
+  Future<void> _migrateV5ToV6(Database database) async {
+    await _createCaptureStorageTables(database);
+  }
+
+  Future<void> _migrateV6ToV7(Database database) async {
+    await _createCaptureInboxTables(database);
+  }
+
+  Future<void> _migrateV7ToV8(Database database) async {
+    await _createCaptureSourceIdentityTable(database);
+    await database.execute('''
+      INSERT INTO capture_source_identity (
+        authenticated_source_id,
+        device_id,
+        bound_at
+      )
+      SELECT authenticated_source_id, MIN(declared_device_id), MIN(created_at)
+      FROM capture_inbox
+      GROUP BY authenticated_source_id
+      HAVING COUNT(DISTINCT declared_device_id) = 1
+    ''');
+  }
+
+  Future<void> _createCaptureCameraSettingsTable(Database database) async {
+    await database.execute('''
+      CREATE TABLE capture_camera_settings (
+        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        photo_profile TEXT NOT NULL DEFAULT 'standard'
+          CHECK (photo_profile IN ('economy', 'standard', 'high_quality')),
+        updated_at TEXT NOT NULL
+      )
+    ''');
+    await database.insert('capture_camera_settings', {
+      'singleton_id': 1,
+      'photo_profile': 'standard',
+      'updated_at': DateTime.now().toUtc().toIso8601String(),
+    });
   }
 
   Future<void> _migrateV4ToV5(Database database) async {
@@ -356,6 +411,122 @@ class RaceDatabase {
     await database.execute('''
       CREATE INDEX race_passage_attribution_corrections_passage
       ON race_passage_attribution_corrections(race_passage_id, corrected_at, id)
+    ''');
+  }
+
+  Future<void> _createCaptureStorageTables(Database database) async {
+    await database.execute('''
+      CREATE TABLE capture_device_identity (
+        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        device_id TEXT NOT NULL UNIQUE,
+        created_at TEXT NOT NULL,
+        next_sequence INTEGER NOT NULL DEFAULT 1 CHECK (next_sequence > 0)
+      )
+    ''');
+    await database.execute('''
+      CREATE TABLE capture_storage_settings (
+        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        max_photo_bytes INTEGER NOT NULL CHECK (max_photo_bytes > 0),
+        quota_bytes INTEGER NOT NULL CHECK (quota_bytes >= max_photo_bytes)
+      )
+    ''');
+    await database.execute('''
+      CREATE TABLE capture_outbox (
+        capture_id TEXT PRIMARY KEY NOT NULL,
+        device_id TEXT NOT NULL
+          REFERENCES capture_device_identity(device_id) ON DELETE RESTRICT,
+        sequence INTEGER NOT NULL CHECK (sequence > 0),
+        captured_at TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        byte_length INTEGER NOT NULL CHECK (byte_length > 0),
+        sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+        relative_path TEXT UNIQUE,
+        staging_path TEXT UNIQUE,
+        source_path TEXT,
+        state TEXT NOT NULL CHECK (
+          state IN (
+            'writing',
+            'queued',
+            'interrupted',
+            'awaitingExplicitAuthorization',
+            'authorizedForSession',
+            'awaitingReceipt',
+            'received'
+          )
+        ),
+        origin_session_id TEXT,
+        origin_source_id TEXT,
+        resume_session_id TEXT,
+        resume_source_id TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        received_at TEXT,
+        UNIQUE (device_id, sequence),
+        CHECK (
+          (origin_session_id IS NULL AND origin_source_id IS NULL) OR
+          (origin_session_id IS NOT NULL AND origin_source_id IS NOT NULL)
+        ),
+        CHECK (
+          (resume_session_id IS NULL AND resume_source_id IS NULL) OR
+          (resume_session_id IS NOT NULL AND resume_source_id IS NOT NULL)
+        ),
+        CHECK (state = 'received' OR relative_path IS NOT NULL),
+        CHECK (
+          state IN ('writing', 'interrupted') OR staging_path IS NULL
+        ),
+        CHECK (state IN ('writing', 'interrupted') OR source_path IS NULL),
+        CHECK (state != 'received' OR received_at IS NOT NULL)
+      )
+    ''');
+    await database.execute('''
+      CREATE INDEX capture_outbox_state_sequence
+      ON capture_outbox(state, sequence)
+    ''');
+  }
+
+  Future<void> _createCaptureInboxTables(Database database) async {
+    await database.execute('''
+      CREATE TABLE capture_inbox_settings (
+        singleton_id INTEGER PRIMARY KEY CHECK (singleton_id = 1),
+        max_photo_bytes INTEGER NOT NULL CHECK (max_photo_bytes > 0),
+        quota_bytes INTEGER NOT NULL CHECK (quota_bytes >= max_photo_bytes)
+      )
+    ''');
+    await database.execute('''
+      CREATE TABLE capture_inbox (
+        capture_id TEXT PRIMARY KEY NOT NULL,
+        authenticated_source_id TEXT NOT NULL,
+        declared_device_id TEXT NOT NULL,
+        sequence INTEGER NOT NULL CHECK (sequence > 0),
+        captured_at TEXT NOT NULL,
+        mime_type TEXT NOT NULL,
+        byte_length INTEGER NOT NULL CHECK (byte_length > 0),
+        sha256 TEXT NOT NULL CHECK (length(sha256) = 64),
+        relative_path TEXT NOT NULL UNIQUE,
+        staging_path TEXT UNIQUE,
+        state TEXT NOT NULL CHECK (state IN ('receiving', 'received')),
+        received_at TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        CHECK (
+          (state = 'receiving' AND received_at IS NULL) OR
+          (state = 'received' AND received_at IS NOT NULL AND staging_path IS NULL)
+        )
+      )
+    ''');
+    await database.execute('''
+      CREATE INDEX capture_inbox_state_created
+      ON capture_inbox(state, created_at)
+    ''');
+  }
+
+  Future<void> _createCaptureSourceIdentityTable(Database database) async {
+    await database.execute('''
+      CREATE TABLE capture_source_identity (
+        authenticated_source_id TEXT PRIMARY KEY NOT NULL,
+        device_id TEXT NOT NULL,
+        bound_at TEXT NOT NULL
+      )
     ''');
   }
 
