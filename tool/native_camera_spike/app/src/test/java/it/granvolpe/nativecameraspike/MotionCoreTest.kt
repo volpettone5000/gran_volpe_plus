@@ -192,6 +192,19 @@ class MotionCoreTest {
         assertEquals("events=$total",5,total)
         assertTrue("span=${lastEvent-firstEvent}",lastEvent-firstEvent<470_000_000L)
     }
+    @Test fun frontalApproachTracksGrowingSilhouetteAndUsesLowerReference() {
+        val d=MotionDetector(MotionConfig(zone=NormalizedZone(.08f,.08f,.92f,.92f),finishLine=FinishLine.FRONT,
+            crossingMode=CrossingMode.VALID_DIRECTION,sampleStep=4,cellSize=16,sensitivity=80,minimumAreaPercent=1,confirmationFrames=2))
+        d.processY(frame(),width,1,width,height,0,width,height,1_000_000_000L)
+        d.processY(frame(),width,1,width,height,0,width,height,3_600_000_000L)
+        val boxes=listOf(Box(140,145,180,185),Box(136,185,184,231),Box(132,215,188,267),Box(126,232,194,288),Box(120,240,200,300))
+        val events=boxes.mapIndexedNotNull { i,box -> d.processY(frame(listOf(box)),width,1,width,height,0,width,height,3_633_000_000L+i*33_333_333L).events.singleOrNull() }
+        assertEquals(1,events.size)
+        assertEquals(ReferencePointKind.LOWER_BODY_ESTIMATE,events.single().referenceKind)
+        assertTrue(events.single().crossedValidWay)
+        assertEquals(.78f,events.single().crossingY,.04f)
+        assertEquals(1,d.totalTracksCreated)
+    }
     @Test fun standardRapidAndSprintProfilesAreSelectableAndStandardIsDefault() {
         assertEquals(listOf(-300,-150,0,150,300),PhotoProfile.STANDARD.offsetsMs)
         assertEquals(listOf(-200,-100,0,100,200),PhotoProfile.RAPIDO.offsetsMs)
@@ -232,5 +245,59 @@ class MotionCoreTest {
         val mapped=PhotoDiagnosticMapping.map(diagnostic)
         assertEquals(MotionLineAxis.HORIZONTAL,mapped.lineAxis); assertEquals(7L,mapped.regions.single().temporaryId)
         assertTrue(mapped.roi.left<mapped.roi.right && mapped.roi.top<mapped.roi.bottom)
+    }
+    @Test fun finiteFinishLineGeometryHandlesHorizontalVerticalAndObliqueSegments() {
+        val horizontal=FinishLine(NormalizedPoint(.2f,.5f),NormalizedPoint(.8f,.5f))
+        val vertical=FinishLine(NormalizedPoint(.5f,.2f),NormalizedPoint(.5f,.8f))
+        val oblique=FinishLine(NormalizedPoint(.2f,.2f),NormalizedPoint(.8f,.8f))
+        assertNotNull(FinishLineGeometry.intersection(horizontal,NormalizedPoint(.5f,.3f),NormalizedPoint(.5f,.7f)))
+        assertNotNull(FinishLineGeometry.intersection(vertical,NormalizedPoint(.3f,.5f),NormalizedPoint(.7f,.5f)))
+        val diagonal=FinishLineGeometry.intersection(oblique,NormalizedPoint(.5f,.3f),NormalizedPoint(.5f,.7f))!!
+        assertEquals(.5f,diagonal.point.x,.001f);assertEquals(.5f,diagonal.point.y,.001f)
+    }
+    @Test fun finiteSegmentRejectsItsExtensionAndDegenerateSegments() {
+        val line=FinishLine(NormalizedPoint(.3f,.5f),NormalizedPoint(.7f,.5f))
+        val outside=FinishLineGeometry.intersection(line,NormalizedPoint(.1f,.3f),NormalizedPoint(.1f,.7f))!!
+        assertFalse(outside.segmentFraction in 0f..1f)
+        assertThrows(IllegalArgumentException::class.java) { FinishLine(NormalizedPoint(.4f,.4f),NormalizedPoint(.42f,.42f)) }
+    }
+    @Test fun finishLineInversionReversesOnlyTheValidSideAndKeepsNanoseconds() {
+        val line=FinishLine(NormalizedPoint(.2f,.5f),NormalizedPoint(.8f,.5f),1)
+        val reverse=line.copy(validSide=-1)
+        val a=NormalizedPoint(.5f,.4f);val b=NormalizedPoint(.5f,.6f)
+        assertTrue(FinishLineGeometry.signedDistance(line,a)<0)
+        assertTrue(FinishLineGeometry.signedDistance(line,a)*line.validSide<0)
+        assertTrue(FinishLineGeometry.signedDistance(reverse,a)*reverse.validSide>0)
+        val crossing=FinishLineGeometry.intersection(line,a,b)!!
+        val t0=123_456_789_012L;val t1=t0+33_333_333L
+        val estimate=t0+((t1-t0).toDouble()*crossing.fraction.toDouble()).toLong()
+        assertTrue(estimate in t0..t1);assertNotEquals(0L,estimate%1_000_000L)
+    }
+    @Test fun previewMappingSupportsAllRightAngleRotations() {
+        assertEquals(.2f to .3f,PreviewCoordinateMapper.previewToImage(.2f,.3f,200,100,0,200,100))
+        assertEquals(.3f to .8f,PreviewCoordinateMapper.previewToImage(.2f,.3f,200,100,90,100,200))
+        assertEquals(.8f to .7f,PreviewCoordinateMapper.previewToImage(.2f,.3f,200,100,180,200,100))
+        assertEquals(.7f to .2f,PreviewCoordinateMapper.previewToImage(.2f,.3f,200,100,270,100,200))
+    }
+    @Test fun previewMappingUsesCameraXCropCoordinates() {
+        val crop=NormalizedCrop(.1f,.2f,.9f,.8f)
+        val left=PreviewCoordinateMapper.previewToImage(0f,.5f,200,100,0,200,100,crop)
+        val top=PreviewCoordinateMapper.previewToImage(.5f,0f,200,100,0,200,100,crop)
+        assertEquals(.2f,left.first,.001f);assertEquals(.5f,left.second,.001f)
+        assertEquals(.5f,top.first,.001f);assertEquals(.2f,top.second,.001f)
+    }
+    @Test fun arrivalOrderUsesInterpolatedSensorCrossingNotCompletionOrderAndMarksAmbiguity() {
+        val ranked=ArrivalOrderPolicy.rank(listOf(
+            ArrivalObservation(9,1_080_000_000L,1_050_000_000L,1_100_000_000L,1_700_000_000L,900_000_000L),
+            ArrivalObservation(4,1_060_000_000L,1_050_000_000L,1_100_000_000L,1_200_000_000L,2_000_000_000L),
+            ArrivalObservation(7,1_400_000_000L,1_366_000_000L,1_433_000_000L)))
+        assertEquals(listOf(4L,9L,7L),ranked.map { it.id })
+        assertTrue(ranked[0].uncertain);assertTrue(ranked[1].uncertain);assertFalse(ranked[2].uncertain)
+    }
+    @Test fun persistedLineNeedsMatchingCameraPreviewGeometry() {
+        assertTrue(FinishLineConfigPolicy.compatible(true,"back|rot=90|crop=16:9","back|rot=90|crop=16:9"))
+        assertFalse(FinishLineConfigPolicy.compatible(false,"same","same"))
+        assertFalse(FinishLineConfigPolicy.compatible(true,"old-crop","new-crop"))
+        assertFalse(FinishLineConfigPolicy.compatible(true,null,"current"))
     }
 }

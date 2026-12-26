@@ -11,20 +11,22 @@ data class PhotoMarker(val x: Float, val y: Float, val direction: MotionDirectio
 data class MotionFrameDiagnostic(
     val zone: NormalizedZone, val lineAxis: MotionLineAxis, val linePosition: Float,
     val regions: List<MotionRegion>, val events: List<MotionEvent>, val imageWidth: Int, val imageHeight: Int,
-    val rotation: Int, val previewWidth: Int, val previewHeight: Int, val sensorTimestampNs: Long
+    val rotation: Int, val previewWidth: Int, val previewHeight: Int, val sensorTimestampNs: Long,
+    val finishLine:FinishLine=FinishLine.LATERAL,val crossingMode:CrossingMode=CrossingMode.BOTH_DIRECTIONS,
+    val crop:NormalizedCrop=NormalizedCrop.FULL
 )
 data class PhotoOverlayData(
     val roi: NormalizedZone,
     val lineAxis: MotionLineAxis,
     val linePosition: Float,
     val regions: List<MotionRegion>,
-    val markers: List<PhotoMarker>
+    val markers: List<PhotoMarker>,val finishLine:FinishLine=FinishLine.LATERAL
 )
 
 object PhotoDiagnosticMapping {
     fun map(d: MotionFrameDiagnostic): PhotoOverlayData {
         fun point(u: Float, v: Float): Pair<Float, Float> {
-            val raw=PreviewCoordinateMapper.previewToImage(u,v,d.imageWidth,d.imageHeight,d.rotation,d.previewWidth,d.previewHeight)
+            val raw=PreviewCoordinateMapper.previewToImage(u,v,d.imageWidth,d.imageHeight,d.rotation,d.previewWidth,d.previewHeight,d.crop)
             return rotateToJpeg(raw.first,raw.second,d.rotation)
         }
         fun bounds(l:Float,t:Float,r:Float,b:Float): FloatArray {
@@ -33,21 +35,21 @@ object PhotoDiagnosticMapping {
         }
         val z=d.zone
         val rz=bounds(z.left,z.top,z.right,z.bottom)
-        val linePts=if(d.lineAxis==MotionLineAxis.VERTICAL) listOf(point(z.left+(z.right-z.left)*d.linePosition,z.top),point(z.left+(z.right-z.left)*d.linePosition,z.bottom))
-            else listOf(point(z.left,z.top+(z.bottom-z.top)*d.linePosition),point(z.right,z.top+(z.bottom-z.top)*d.linePosition))
+        val linePts=listOf(point(d.finishLine.a.x,d.finishLine.a.y),point(d.finishLine.b.x,d.finishLine.b.y))
         val axis=if(kotlin.math.abs(linePts[0].first-linePts[1].first)>=kotlin.math.abs(linePts[0].second-linePts[1].second)) MotionLineAxis.VERTICAL else MotionLineAxis.HORIZONTAL
         val mappedZone=NormalizedZone(rz[0].coerceIn(0f,.999f),rz[1].coerceIn(0f,.999f),rz[2].coerceIn(.001f,1f),rz[3].coerceIn(.001f,1f))
         val globalPosition=if(axis==MotionLineAxis.VERTICAL) (linePts[0].first+linePts[1].first)/2 else (linePts[0].second+linePts[1].second)/2
         val position=if(axis==MotionLineAxis.VERTICAL) (globalPosition-mappedZone.left)/(mappedZone.right-mappedZone.left) else (globalPosition-mappedZone.top)/(mappedZone.bottom-mappedZone.top)
         val regions=d.regions.map { region ->
             val b=bounds(region.left,region.top,region.right,region.bottom)
-            region.copy(left=b[0],top=b[1],right=b[2],bottom=b[3])
+            val reference=point(region.referenceX,region.referenceY)
+            region.copy(left=b[0],top=b[1],right=b[2],bottom=b[3],referenceX=reference.first,referenceY=reference.second)
         }
         val markers=d.events.map { event ->
-            val p=rotateToJpeg(event.crossingX,event.crossingY,d.rotation)
+            val p=point(event.crossingX,event.crossingY)
             PhotoMarker(p.first,p.second,event.direction,(event.eventTimestampNs-d.sensorTimestampNs)/1_000_000.0)
         }
-        return PhotoOverlayData(mappedZone,axis,position.coerceIn(0f,1f),regions,markers)
+        return PhotoOverlayData(mappedZone,axis,position.coerceIn(0f,1f),regions,markers,FinishLine(NormalizedPoint(linePts[0].first.coerceIn(0f,1f),linePts[0].second.coerceIn(0f,1f)),NormalizedPoint(linePts[1].first.coerceIn(0f,1f),linePts[1].second.coerceIn(0f,1f)),d.finishLine.validSide))
     }
     private fun rotateToJpeg(u:Float,v:Float,rotation:Int)=when(((rotation%360)+360)%360) {
         90 -> (1f-v) to u
@@ -78,9 +80,12 @@ class PhotoDiagnosticOverlay(context: Context) : View(context) {
         fun y(v:Float)=top+v*drawH
         val z=RectF(x(d.roi.left),y(d.roi.top),x(d.roi.right),y(d.roi.bottom))
         canvas.drawRect(z,roiPaint)
-        if(d.lineAxis==MotionLineAxis.VERTICAL) { val at=x(d.roi.left+(d.roi.right-d.roi.left)*d.linePosition); canvas.drawLine(at,y(d.roi.top),at,y(d.roi.bottom),linePaint) }
-        else { val at=y(d.roi.top+(d.roi.bottom-d.roi.top)*d.linePosition); canvas.drawLine(x(d.roi.left),at,x(d.roi.right),at,linePaint) }
-        d.regions.forEach { canvas.drawRect(x(it.left),y(it.top),x(it.right),y(it.bottom),regionPaint); canvas.drawText("T${it.temporaryId} ${it.state}",x(it.left),y(it.top)-3,labelPaint) }
+        val ax=x(d.finishLine.a.x);val ay=y(d.finishLine.a.y);val bx=x(d.finishLine.b.x);val by=y(d.finishLine.b.y)
+        canvas.drawLine(ax,ay,bx,by,linePaint)
+        val dx=bx-ax;val dy=by-ay;val len=kotlin.math.hypot(dx.toDouble(),dy.toDouble()).toFloat().coerceAtLeast(1f);val mx=(ax+bx)/2;val my=(ay+by)/2
+        val nx=(-dy/len)*d.finishLine.validSide;val ny=(dx/len)*d.finishLine.validSide
+        canvas.drawLine(mx-nx*20,my-ny*20,mx+nx*20,my+ny*20,linePaint)
+        d.regions.forEach { canvas.drawRect(x(it.left),y(it.top),x(it.right),y(it.bottom),regionPaint); canvas.drawText("T${it.temporaryId} ${it.state}",x(it.left),y(it.top)-3,labelPaint);canvas.drawCircle(x(it.referenceX),y(it.referenceY),5f,markerPaint) }
         d.markers.forEach { canvas.drawCircle(x(it.x),y(it.y),7f,markerPaint); canvas.drawText("${it.direction} ${"%.1f".format(it.relativeMs)}ms",x(it.x)+8,y(it.y),markerPaint) }
     }
 }

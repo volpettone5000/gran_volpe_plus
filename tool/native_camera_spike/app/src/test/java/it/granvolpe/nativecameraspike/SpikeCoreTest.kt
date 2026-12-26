@@ -42,6 +42,28 @@ class SpikeCoreTest {
         assertEquals(30, s.p50); assertEquals(40, s.p95); assertEquals(40, s.p99)
         assertNull(SpikeStatistics.summarize(emptyList()))
     }
+    @Test fun numericDetectionControlsValidateAndConvertFrameDuration() {
+        assertEquals(55,NumericSettingPolicy.parseInteger("55",1,100))
+        assertNull(NumericSettingPolicy.parseInteger("101",1,100))
+        assertNull(NumericSettingPolicy.parseInteger("x",1,100))
+        assertEquals(66.666,NumericSettingPolicy.confirmationMillis(2,30)!!,.001)
+        assertEquals("33.495 ms",formatMillis(33_494_744.243))
+    }
+    @Test fun namedDetectionProfilesRemainSeparateFromPhotoProfiles() {
+        val base=MotionConfig()
+        assertEquals(base,DetectionProfiles.apply(DetectionProfile.BASE,base))
+        assertEquals(base,DetectionProfiles.apply(DetectionProfile.INTERNO,base))
+        assertEquals(base,DetectionProfiles.apply(DetectionProfile.ESTERNO,base))
+        val tuned=base.copy(sensitivity=80,minimumAreaPercent=5)
+        assertEquals(tuned,DetectionProfiles.apply(DetectionProfile.PERSONALIZZATO,tuned))
+        assertEquals(PhotoProfile.RAPIDO,PhotoProfile.entries.first { it.name=="RAPIDO" })
+    }
+    @Test fun sessionArrivalRankingIsIndependentAndUsesCrossingTimestamp() {
+        val first=ArrivalOrderPolicy.rank(listOf(ArrivalObservation(1,20,10,30,90,900),ArrivalObservation(2,10,10,30,40,5)))
+        val second=ArrivalOrderPolicy.rank(listOf(ArrivalObservation(3,8,7,9,80,900)))
+        assertEquals(listOf(2L,1L),first.map { it.id })
+        assertEquals(1,second.single().rank)
+    }
     @Test fun ringHonorsTimeAndByteLimitsAndTemporalSelection() {
         val ring = FrameRingBuffer(100, 16)
         val firstBuffer = ring.acquireBuffer(4); ring.add(frame(1,0,4).copy(bytes = firstBuffer)); ring.add(frame(2,50,4)); assertEquals(2, ring.size())

@@ -40,6 +40,41 @@ enum class PhotoProfile(val offsetsMs: List<Int>) {
 }
 
 enum class PhotoRequestStatus { WAITING, LEASED, SAVED, FAILED }
+enum class PhotoPurpose { PASSAGE, IDENTIFICATION }
+enum class DetectionProfile { BASE, INTERNO, ESTERNO, PERSONALIZZATO }
+object NumericSettingPolicy {
+    fun parseInteger(text:String,min:Int,max:Int):Int?=text.trim().toIntOrNull()?.takeIf { it in min..max }
+    fun confirmationMillis(frames:Int,fps:Int):Double?=if(frames>0&&fps>0) frames*1000.0/fps else null
+}
+object DetectionProfiles {
+    fun apply(profile:DetectionProfile,current:MotionConfig):MotionConfig {
+        if(profile==DetectionProfile.PERSONALIZZATO) return current
+        val base=MotionConfig()
+        return current.copy(sampleStep=base.sampleStep,cellSize=base.cellSize,sensitivity=base.sensitivity,
+            minimumAreaPercent=base.minimumAreaPercent,confirmationFrames=base.confirmationFrames,
+            lowerReferencePercent=base.lowerReferencePercent,lineHysteresis=base.lineHysteresis)
+    }
+}
+data class ArrivalObservation(val id:Long,val crossingTimestampNs:Long,val firstFrameTimestampNs:Long,val secondFrameTimestampNs:Long,
+    val confirmationTimestampNs:Long=secondFrameTimestampNs,val jpegCompletedElapsedNs:Long=0L)
+data class ArrivalRank(val id:Long,val rank:Int,val uncertain:Boolean)
+object ArrivalOrderPolicy {
+    fun rank(observations:List<ArrivalObservation>):List<ArrivalRank> {
+        val ordered=observations.sortedWith(compareBy<ArrivalObservation> { it.crossingTimestampNs }.thenBy { it.id })
+        val uncertain=HashSet<Long>()
+        for(i in ordered.indices) for(j in i+1 until ordered.size) {
+            val a=ordered[i];val b=ordered[j]
+            val overlaps=maxOf(a.firstFrameTimestampNs,b.firstFrameTimestampNs)<=minOf(a.secondFrameTimestampNs,b.secondFrameTimestampNs)
+            val resolution=maxOf(a.secondFrameTimestampNs-a.firstFrameTimestampNs,b.secondFrameTimestampNs-b.firstFrameTimestampNs)
+            if(overlaps && kotlin.math.abs(a.crossingTimestampNs-b.crossingTimestampNs)<=resolution) { uncertain.add(a.id);uncertain.add(b.id) }
+        }
+        return ordered.mapIndexed { index,event -> ArrivalRank(event.id,index+1,event.id in uncertain) }
+    }
+}
+object FinishLineConfigPolicy {
+    fun compatible(wasConfirmed:Boolean,savedGeometrySignature:String?,currentGeometrySignature:String):Boolean =
+        wasConfirmed && !savedGeometrySignature.isNullOrBlank() && savedGeometrySignature==currentGeometrySignature
+}
 object JpegQueuePolicy {
     const val CAPACITY = 30
     const val ACCESSORY_LIMIT = 24
@@ -86,8 +121,11 @@ data class MotionClassificationResult(val classification: MotionClassification, 
 object MotionClassifier {
     /** A broad connected silhouette suggests a group; separated components alone can be limbs/shadows. */
     fun classify(componentCount: Int, trackPersistenceFrames: Int, componentAreaPercent: Double,
-                 trajectoryCoherent: Boolean, illuminationChanged: Boolean): MotionClassificationResult = when {
+                 trajectoryCoherent: Boolean, illuminationChanged: Boolean,
+                 lowerReferenceAvailable:Boolean=true,edgeClipped:Boolean=false): MotionClassificationResult = when {
         illuminationChanged -> MotionClassificationResult(MotionClassification.UNCERTAIN, "variazione globale di illuminazione durante l'evento")
+        !lowerReferenceAvailable -> MotionClassificationResult(MotionClassification.UNCERTAIN, "zona inferiore non disponibile; usato il centroide come fallback")
+        edgeClipped -> MotionClassificationResult(MotionClassification.UNCERTAIN, "sagoma parziale sul bordo: riferimento inferiore incompleto")
         componentAreaPercent >= 28.0 -> MotionClassificationResult(MotionClassification.POSSIBLE_GROUP, "regione connessa ampia (${"%.1f".format(java.util.Locale.US, componentAreaPercent)}% della ROI)")
         trajectoryCoherent && trackPersistenceFrames >= 2 && componentCount in 1..4 -> MotionClassificationResult(MotionClassification.SINGLE_PASS, "traiettoria coerente e persistente; frammenti compatibili con una singola sagoma")
         trajectoryCoherent && trackPersistenceFrames >= 3 && componentCount > 4 -> MotionClassificationResult(MotionClassification.UNCERTAIN, "molti frammenti o soggetti sovrapposti; numero non distinguibile")
