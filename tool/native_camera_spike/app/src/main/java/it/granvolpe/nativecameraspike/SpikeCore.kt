@@ -40,6 +40,13 @@ enum class PhotoProfile(val offsetsMs: List<Int>) {
 }
 
 enum class PhotoRequestStatus { WAITING, LEASED, SAVED, FAILED }
+object JpegQueuePolicy {
+    const val CAPACITY = 30
+    const val ACCESSORY_LIMIT = 24
+    const val CENTRAL_RESERVE = CAPACITY - ACCESSORY_LIMIT
+    fun priority(offsetMs: Int) = if(offsetMs==0) 0 else 10+kotlin.math.abs(offsetMs)
+    fun accessoryAllowed(accessoriesInFlight:Int) = accessoriesInFlight < ACCESSORY_LIMIT
+}
 enum class PhotoFailureReason {
     PREVIOUS_FRAME_UNAVAILABLE, FUTURE_FRAME_UNAVAILABLE, TIMEOUT, TEMPORAL_GAP,
     OUTSIDE_TOLERANCE, BUFFER_OVERWRITTEN, QUEUE_FULL, ENCODING_ERROR,

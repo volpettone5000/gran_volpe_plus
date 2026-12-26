@@ -26,7 +26,10 @@ class MotionOverlayView(context: Context, private val changed: (MotionConfig) ->
         canvas.drawRect(z, fillPaint); canvas.drawRect(z, zonePaint)
         if (config.lineAxis == MotionLineAxis.VERTICAL) { val x=z.left+z.width()*config.linePosition; canvas.drawLine(x,z.top,x,z.bottom,linePaint) }
         else { val y=z.top+z.height()*config.linePosition; canvas.drawLine(z.left,y,z.right,y,linePaint) }
-        for (r in regions) canvas.drawRect(r.left*width,r.top*height,r.right*width,r.bottom*height,regionPaint)
+        for (r in regions) {
+            canvas.drawRect(r.left*width,r.top*height,r.right*width,r.bottom*height,regionPaint)
+            canvas.drawText("T${r.temporaryId} ${r.state}",r.left*width,(r.top*height-4f).coerceAtLeast(14f),regionPaint)
+        }
         canvas.drawCircle(z.right,z.bottom,16f,zonePaint)
     }
     override fun onTouchEvent(event: TouchEvent): Boolean {

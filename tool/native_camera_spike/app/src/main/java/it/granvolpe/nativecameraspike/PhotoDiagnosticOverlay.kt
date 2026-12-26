@@ -80,7 +80,7 @@ class PhotoDiagnosticOverlay(context: Context) : View(context) {
         canvas.drawRect(z,roiPaint)
         if(d.lineAxis==MotionLineAxis.VERTICAL) { val at=x(d.roi.left+(d.roi.right-d.roi.left)*d.linePosition); canvas.drawLine(at,y(d.roi.top),at,y(d.roi.bottom),linePaint) }
         else { val at=y(d.roi.top+(d.roi.bottom-d.roi.top)*d.linePosition); canvas.drawLine(x(d.roi.left),at,x(d.roi.right),at,linePaint) }
-        d.regions.forEach { canvas.drawRect(x(it.left),y(it.top),x(it.right),y(it.bottom),regionPaint); canvas.drawText("T${it.temporaryId}",x(it.left),y(it.top)-3,labelPaint) }
+        d.regions.forEach { canvas.drawRect(x(it.left),y(it.top),x(it.right),y(it.bottom),regionPaint); canvas.drawText("T${it.temporaryId} ${it.state}",x(it.left),y(it.top)-3,labelPaint) }
         d.markers.forEach { canvas.drawCircle(x(it.x),y(it.y),7f,markerPaint); canvas.drawText("${it.direction} ${"%.1f".format(it.relativeMs)}ms",x(it.x)+8,y(it.y),markerPaint) }
     }
 }

@@ -55,6 +55,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var motionOverlay: MotionOverlayView
     private lateinit var panel: TextView
     private lateinit var operatorStatus: TextView
+    private lateinit var photoProfileQuick: Button
+    private lateinit var overlayQuick: Button
     private lateinit var image: ImageView
     private lateinit var resolution: Spinner
     private lateinit var mode: Spinner
@@ -73,12 +75,14 @@ class MainActivity : ComponentActivity() {
     private lateinit var startButton: Button
     private lateinit var stopButton: Button
     private val cameraExecutor = Executors.newSingleThreadExecutor()
-    private val jpegExecutor = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, ArrayBlockingQueue(2), ThreadPoolExecutor.AbortPolicy())
+    private val jpegExecutor = ThreadPoolExecutor(1, 1, 0, TimeUnit.MILLISECONDS, java.util.concurrent.PriorityBlockingQueue(), ThreadPoolExecutor.AbortPolicy())
     private val photoScheduler = ScheduledThreadPoolExecutor(1)
     private val eventIoExecutor = Executors.newSingleThreadExecutor()
     private val eventSavePending = AtomicBoolean(false)
     private val eventSaveDirty = AtomicBoolean(false)
     private val photoSlots = BoundedRequestGate(30)
+    private val jpegTaskSlots = BoundedRequestGate(JpegQueuePolicy.CAPACITY)
+    private val accessoryJpegSlots = BoundedRequestGate(JpegQueuePolicy.ACCESSORY_LIMIT)
     private val detector = MotionDetector()
     private val motionDiagnosticsByTimestamp = ConcurrentHashMap<Long, MotionFrameDiagnostic>()
     private val motionDiagnosticTimestampOrder = ConcurrentLinkedQueue<Long>()
@@ -90,6 +94,11 @@ class MainActivity : ComponentActivity() {
     private val uncertainEvents = AtomicLong(); private val singleEvents = AtomicLong()
     private val imageRequests = AtomicLong(); private val imagesObtained = AtomicLong(); private val missingImages = AtomicLong()
     private val maxJpegDepth = AtomicInteger()
+    private val jpegRejectedCenter = AtomicLong(); private val jpegRejectedAccessory = AtomicLong()
+    private val centerPhotoFailed = AtomicLong(); private val accessoryPhotoFailed = AtomicLong(); private val jpegReusedCount = AtomicLong()
+    private val jpegWaitTotalNs = AtomicLong(); private val jpegWaitMaxNs = AtomicLong(); private val jpegWaitSamples = AtomicLong()
+    private val protectedFrameRefs = HashMap<Long, Pair<Int, Int>>()
+    private val protectedFrameBytes = AtomicLong()
     private val droppedMotionRegions = AtomicLong()
     private var startSensorTimestampNs = 0L
     private var latestMotionResult: MotionFrameResult? = null
@@ -121,9 +130,14 @@ class MainActivity : ComponentActivity() {
     private data class StoredMotionEvent(
         val sequence: Long, val source: MotionEvent, val relativeNs: Long, val kind: String,
         val direction: MotionDirection, val intensity: Double, val regionCount: Int, val ambiguous: Boolean,
-        val photos: MutableList<StoredPhoto> = mutableListOf(), val requests: MutableList<StoredPhotoRequest> = mutableListOf(), var missing: Int = 0
+        val photos: MutableList<StoredPhoto> = mutableListOf(), val requests: MutableList<StoredPhotoRequest> = mutableListOf(), var missing: Int = 0,
+        val photoProfile: String = "STANDARD"
     )
     private data class AutoPhotoTask(val event: StoredMotionEvent, val request: StoredPhotoRequest, val lease: FrameLease, val requestedAt: Long)
+    private data class PrioritizedJpegTask(val priority: Int, val sequence: Long, val enqueuedNs: Long, val action: () -> Unit, val release: () -> Unit, val waited: (Long) -> Unit) : Runnable, Comparable<PrioritizedJpegTask> {
+        override fun run() { waited((SystemClock.elapsedRealtimeNanos()-enqueuedNs).coerceAtLeast(0)); try { action() } finally { release() } }
+        override fun compareTo(other: PrioritizedJpegTask) = compareValuesBy(this, other, PrioritizedJpegTask::priority, PrioritizedJpegTask::sequence)
+    }
     private val eventImageDirectory: File by lazy { File(filesDir, "motion-events").apply { mkdirs() } }
     private val sessionFileToken = System.currentTimeMillis()
     private val frames = FrameRingBuffer(1_000_000_000L, 64L * 1024 * 1024)
@@ -174,6 +188,13 @@ class MainActivity : ComponentActivity() {
         root.addView(previewFrame, LinearLayout.LayoutParams(-1, dp(230)))
         operatorStatus = TextView(this).apply { textSize = 14f; text = "Pronto"; setPadding(dp(8),dp(4),dp(8),dp(4)) }
         root.addView(operatorStatus)
+        val quickMotion=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;visibility=View.GONE }
+        photoProfileQuick=Button(this).apply { text="PROFILO FOTOGRAFICO\nSTANDARD · 5 offset";textSize=10f;setOnClickListener {
+            val labels=listOf("STANDARD · -300, -150, 0, +150, +300 ms","RAPIDO · -200, -100, 0, +100, +200 ms","SPRINT · -100, -50, 0, +50, +100 ms","Personalizzato")
+            AlertDialog.Builder(this@MainActivity).setTitle("PROFILO FOTOGRAFICO").setItems(labels.toTypedArray()) { _,which -> photoProfile.setSelection(which) }.show()
+        } }
+        overlayQuick=Button(this).apply { text="Overlay diagnostico: OFF";textSize=10f;setOnClickListener { diagnosticsToggle.isChecked=!diagnosticsToggle.isChecked } }
+        quickMotion.addView(photoProfileQuick,LinearLayout.LayoutParams(0,dp(54),1f));quickMotion.addView(overlayQuick,LinearLayout.LayoutParams(0,dp(54),1f));root.addView(quickMotion)
         val scroll = ScrollView(this); val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(4), dp(8), dp(8)) }
         scroll.addView(controls); root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         fun label(text: String) { controls.addView(TextView(this).apply { this.text = text; textSize = 12f }) }
@@ -222,16 +243,20 @@ class MainActivity : ComponentActivity() {
         motionControls.addView(TextView(this).apply { text="Direzione" })
         val directionSpinner=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("Entrambe","Sinistra → destra","Destra → sinistra","Alto → basso","Basso → alto")); motionControls.addView(this) }
         directionSpinner.onItemSelectedListener=simpleSelection { i -> lineDirection=when(i){1->MotionDirection.LEFT_TO_RIGHT;2->MotionDirection.RIGHT_TO_LEFT;3->MotionDirection.TOP_TO_BOTTOM;4->MotionDirection.BOTTOM_TO_TOP;else->MotionDirection.BOTH}; detector.config=detector.config.copy(direction=lineDirection) }
-        motionControls.addView(TextView(this).apply { text="Profilo temporale fotografie" })
-        photoProfile=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("STANDARD: -300, -150, 0, +150, +300 ms","RAPIDO: -200, -100, 0, +100, +200 ms","SPRINT: -100, -50, 0, +50, +100 ms","Personalizzato")); motionControls.addView(this) }
-        photoOffsets=EditText(this).apply { hint="Offset foto evento (ms, virgole)"; setText("-300,-150,0,150,300"); inputType=android.text.InputType.TYPE_CLASS_TEXT }; motionControls.addView(photoOffsets)
+        motionControls.addView(TextView(this).apply { text="PROFILO FOTOGRAFICO"; textSize=16f; setPadding(0,dp(8),0,dp(4)) })
+        photoProfile=Spinner(this).apply { contentDescription="Profilo fotografico attivo"; minimumHeight=dp(48); adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("STANDARD · -300, -150, 0, +150, +300 ms","RAPIDO · -200, -100, 0, +100, +200 ms","SPRINT · -100, -50, 0, +50, +100 ms","Personalizzato")); motionControls.addView(this) }
+        motionControls.addView(TextView(this).apply { text="Offset del profilo fotografico"; textSize=12f })
+        photoOffsets=EditText(this).apply { hint="Offset foto evento (ms, virgole)"; setText("-300,-150,0,150,300"); inputType=android.text.InputType.TYPE_CLASS_TEXT; isFocusable=false; isClickable=false }; motionControls.addView(photoOffsets)
         photoProfile.onItemSelectedListener=simpleSelection { index ->
-            if(index < PhotoProfile.entries.size) photoOffsets.setText(PhotoProfile.entries[index].offsetsMs.joinToString(","))
+            if(index < PhotoProfile.entries.size) { photoOffsets.setText(PhotoProfile.entries[index].offsetsMs.joinToString(",")); photoOffsets.isFocusable=false; photoOffsets.isClickable=false }
+            else { photoOffsets.isFocusableInTouchMode=true; photoOffsets.isClickable=true; photoOffsets.hint="Offset personalizzati (ms, virgole)" }
+            val profileName=if(index<PhotoProfile.entries.size) PhotoProfile.entries[index].name else "Personalizzato"
+            photoProfileQuick.text="PROFILO FOTOGRAFICO\n$profileName · ${photoOffsets.text} ms"
         }
         storageLimit=EditText(this).apply { hint="Limite immagini MiB"; setText("512"); inputType=2 }; motionControls.addView(storageLimit)
         motionControls.addView(Button(this).apply { text="Ricalibra sfondo"; setOnClickListener { detector.resetModel(); operatorStatus.text="Calibrazione sfondo…" } })
         motionControls.addView(Button(this).apply { text="Storico eventi"; setOnClickListener { showEventHistory() } })
-        diagnosticsToggle=CheckBox(this).apply { text="Diagnostica dettagliata"; isChecked=false; setOnCheckedChangeListener { _, checked -> detailedDiagnostics=checked; panel.visibility=if(checked) View.VISIBLE else View.GONE } }
+        diagnosticsToggle=CheckBox(this).apply { text="Overlay diagnostico e report dettagliato"; isChecked=false; setOnCheckedChangeListener { _, checked -> detailedDiagnostics=checked; panel.visibility=if(checked) View.VISIBLE else View.GONE;overlayQuick.text=if(checked) "Overlay diagnostico: ON" else "Overlay diagnostico: OFF" } }
         motionControls.addView(diagnosticsToggle)
         val hardwareButton=Button(this).apply { text="Capacità fotocamere Camera2"; setOnClickListener { hardwarePanel.visibility=if(hardwarePanel.visibility==View.VISIBLE) View.GONE else View.VISIBLE; if(hardwarePanel.visibility==View.VISIBLE) hardwarePanel.text=hardwareReport() } }
         motionControls.addView(hardwareButton)
@@ -243,6 +268,7 @@ class MainActivity : ComponentActivity() {
             previewFrame.layoutParams=previewFrame.layoutParams.apply { height=dp(if(isMotion) 340 else 230) }
             motionOverlay.visibility=if(isMotion) View.VISIBLE else View.GONE
             motionControls.visibility=if(isMotion) View.VISIBLE else View.GONE
+            quickMotion.visibility=if(isMotion) View.VISIBLE else View.GONE
             panel.visibility=if(isMotion && !detailedDiagnostics) View.GONE else View.VISIBLE
             startButton.text=if(isMotion) "Avvia rilevamento" else "Avvia"
             stopButton.text=if(isMotion) "Arresta rilevamento" else "Arresta"
@@ -441,6 +467,8 @@ class MainActivity : ComponentActivity() {
         cachedMotionStats=null
         candidateEvents.set(0); confirmedEvents.set(0); ambiguousEvents.set(0); uncertainEvents.set(0); singleEvents.set(0)
         imageRequests.set(0); imagesObtained.set(0); missingImages.set(0); maxJpegDepth.set(0)
+        jpegRejectedCenter.set(0);jpegRejectedAccessory.set(0);centerPhotoFailed.set(0);accessoryPhotoFailed.set(0);jpegReusedCount.set(0)
+        jpegWaitTotalNs.set(0);jpegWaitMaxNs.set(0);jpegWaitSamples.set(0);synchronized(protectedFrameRefs){protectedFrameRefs.clear();protectedFrameBytes.set(0)}
         droppedMotionRegions.set(0)
         if(mode.selectedItemPosition==5) detector.resetModel()
         captureFrameByTimestamp.clear(); captureTimestampOrder.clear(); deliveredSensorTimestamps.clear(); deliveredTimestampOrder.clear()
@@ -554,18 +582,40 @@ class MainActivity : ComponentActivity() {
 
     private fun enqueueJpeg(request: PendingJpeg?) {
         if (request == null) { render(); return }
-        try {
-            jpegExecutor.execute {
+        val accepted=submitJpeg(10,request.id,listOf(request.lease.selected.frame)) {
                 val encoded = HashMap<Long, EncodedFrame>()
                 jpegBusy.set(true)
                 try { processJpeg(request, encoded, SystemClock.elapsedRealtimeNanos()) }
                 finally { jpegBusy.set(false); request.lease.close() }
-            }
+        }
+        if(accepted) {
             recordJpegQueueDepth()
-        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        } else {
+            jpegRejectedAccessory.incrementAndGet()
             request.lease.close()
             synchronized(jpegResults) { jpegResults.add("${request.label} #${request.id}: coda JPEG piena, richiesta rifiutata") }
             render()
+        }
+    }
+
+    private fun submitJpeg(priority:Int, sequence:Long, protectedFrames:List<BufferedFrame> = emptyList(), central:Boolean=false, action:()->Unit):Boolean {
+        if(!central && !accessoryJpegSlots.tryAcquire()) return false
+        if(!jpegTaskSlots.tryAcquire()) { if(!central) accessoryJpegSlots.release();return false }
+        maxJpegDepth.updateAndGet { maxOf(it,jpegTaskSlots.inFlight()) }
+        val uniqueFrames=protectedFrames.distinctBy { it.id }
+        synchronized(protectedFrameRefs) { uniqueFrames.forEach { frame -> val prior=protectedFrameRefs[frame.id];if(prior==null) protectedFrameBytes.addAndGet(frame.bytes.size.toLong());protectedFrameRefs[frame.id]=frame.bytes.size to ((prior?.second?:0)+1) } }
+        val enqueuedNs=SystemClock.elapsedRealtimeNanos()
+        return try {
+            jpegExecutor.execute(PrioritizedJpegTask(priority,sequence,enqueuedNs,action, {
+                synchronized(protectedFrameRefs) { uniqueFrames.forEach { frame -> val prior=protectedFrameRefs[frame.id] ?: return@forEach;if(prior.second<=1){protectedFrameRefs.remove(frame.id);protectedFrameBytes.addAndGet(-prior.first.toLong())}else protectedFrameRefs[frame.id]=prior.copy(second=prior.second-1) } }
+                if(!central) accessoryJpegSlots.release()
+                jpegTaskSlots.release()
+            }, { wait -> jpegWaitTotalNs.addAndGet(wait);jpegWaitSamples.incrementAndGet();jpegWaitMaxNs.updateAndGet { maxOf(it,wait) } }) )
+            true
+        } catch(_:java.util.concurrent.RejectedExecutionException) {
+            synchronized(protectedFrameRefs) { uniqueFrames.forEach { frame -> val prior=protectedFrameRefs[frame.id] ?: return@forEach;if(prior.second<=1){protectedFrameRefs.remove(frame.id);protectedFrameBytes.addAndGet(-prior.first.toLong())}else protectedFrameRefs[frame.id]=prior.copy(second=prior.second-1) } }
+            if(!central) accessoryJpegSlots.release()
+            jpegTaskSlots.release(); false
         }
     }
 
@@ -627,16 +677,17 @@ class MainActivity : ComponentActivity() {
         }
         if (valid.isEmpty()) { render(); return }
         val requests = valid
-        try {
-            jpegExecutor.execute {
+        val accepted=submitJpeg(20,simulation,requests.map { it.lease.selected.frame }) {
                 val encoded = HashMap<Long, EncodedFrame>()
                 jpegBusy.set(true)
                 val workerStarted = SystemClock.elapsedRealtimeNanos()
                 try { requests.forEach { processJpeg(it, encoded, workerStarted) } }
                 finally { requests.forEach { it.lease.close() }; jpegBusy.set(false) }
-            }
+        }
+        if(accepted) {
             recordJpegQueueDepth()
-        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        } else {
+            jpegRejectedAccessory.incrementAndGet()
             requests.forEach { it.lease.close() }
             synchronized(jpegResults) { jpegResults.add("sim-$simulation: coda JPEG piena, richieste rifiutate") }
         }
@@ -654,8 +705,9 @@ class MainActivity : ComponentActivity() {
             MotionClassification.POSSIBLE_GROUP -> "Possibile gruppo"
             MotionClassification.UNCERTAIN -> "Rilevamento incerto"
         }
+        val profile=photoProfile.selectedItemPosition.takeIf { it in PhotoProfile.entries.indices }?.let { PhotoProfile.entries[it].name } ?: "Personalizzato"
         val record=StoredMotionEvent(sequence,source,relative,kind,source.direction,source.intensity,source.regions,
-            source.classification != MotionClassification.SINGLE_PASS)
+            source.classification != MotionClassification.SINGLE_PASS, photoProfile=profile)
         PhotoCapturePolicy.prioritizeOffsets(activePhotoOffsets)
             .forEach { record.requests.add(StoredPhotoRequest(it,source.eventTimestampNs+it*1_000_000L)) }
         synchronized(eventLock) {
@@ -672,7 +724,7 @@ class MainActivity : ComponentActivity() {
         for(request in record.requests) {
             val offsetMs=request.offsetMs
             imageRequests.incrementAndGet()
-            if(!photoSlots.tryAcquire()) { markPhotoMissing(record,request,PhotoFailureReason.QUEUE_FULL); continue }
+            if(!photoSlots.tryAcquire()) { if(offsetMs==0) jpegRejectedCenter.incrementAndGet() else jpegRejectedAccessory.incrementAndGet();markPhotoMissing(record,request,PhotoFailureReason.QUEUE_FULL); continue }
             val waitNs=PhotoRequestPlanner.waitNs(request.requestedTimestampNs,currentSensorTimestampNs)
             if(waitNs==0L) requestAutoPhoto(record,request)
             else try { photoScheduler.schedule({ requestAutoPhoto(record,request) },waitNs+20_000_000L,TimeUnit.NANOSECONDS) }
@@ -704,14 +756,15 @@ class MainActivity : ComponentActivity() {
         }
         scheduleEventSave()
         val task=AutoPhotoTask(event,request,lease,requestedAt)
-        try {
-            jpegExecutor.execute {
+        val accepted=submitJpeg(JpegQueuePolicy.priority(request.offsetMs),event.sequence*10L+request.offsetMs.toLong()+1000L,listOf(frame),central=request.offsetMs==0) {
                 try { saveAutoPhoto(task) }
                 catch(_:Exception) { markPhotoMissing(event,request,PhotoFailureReason.PERSISTENCE_ERROR) }
                 finally { lease.close(); photoSlots.release() }
-            }
+        }
+        if(accepted) {
             recordJpegQueueDepth()
-        } catch (_: java.util.concurrent.RejectedExecutionException) {
+        } else {
+            if(request.offsetMs==0) jpegRejectedCenter.incrementAndGet() else jpegRejectedAccessory.incrementAndGet()
             lease.close(); photoSlots.release(); markPhotoMissing(event,request,PhotoFailureReason.QUEUE_FULL)
         }
     }
@@ -720,6 +773,7 @@ class MainActivity : ComponentActivity() {
         val frame=task.lease.selected.frame
         val cached=encodedPhotos[frame.id]
         val reusedEncoding=cached!=null
+        if(reusedEncoding) jpegReusedCount.incrementAndGet()
         val encoding=cached ?: run {
             val started=SystemClock.elapsedRealtimeNanos()
             val out=ByteArrayOutputStream()
@@ -762,13 +816,16 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun markPhotoMissing(event: StoredMotionEvent, request: StoredPhotoRequest, reason: PhotoFailureReason) {
-        synchronized(eventLock) { if(request.status != PhotoRequestStatus.FAILED) event.missing++; request.status=PhotoRequestStatus.FAILED; request.reason=reason }
+        synchronized(eventLock) {
+            if(request.status != PhotoRequestStatus.FAILED) { event.missing++;if(request.offsetMs==0) centerPhotoFailed.incrementAndGet() else accessoryPhotoFailed.incrementAndGet() }
+            request.status=PhotoRequestStatus.FAILED; request.reason=reason
+        }
         scheduleEventSave()
         missingImages.incrementAndGet()
         synchronized(jpegResults) { jpegResults.add("evento #${event.sequence} offset=${request.offsetMs}ms tsRichiesto=${request.requestedTimestampNs} tsSelezionato=${request.selectedTimestampNs ?: "n/d"} errore=${request.errorMs?.let { "%.3f".format(it)+"ms" } ?: "n/d"} stato=FALLITO motivo=$reason") }
         runOnUiThread { render() }
     }
-    private fun recordJpegQueueDepth() { val depth=jpegExecutor.queue.size; maxJpegDepth.updateAndGet { maxOf(it,depth) } }
+    private fun recordJpegQueueDepth() { val depth=jpegTaskSlots.inFlight(); maxJpegDepth.updateAndGet { maxOf(it,depth) } }
     private fun directoryBytes(dir: File): Long = dir.listFiles()?.sumOf { if(it.isFile) it.length() else 0L } ?: 0L
     private fun scheduleEventSave() {
         eventSaveDirty.set(true)
@@ -794,6 +851,7 @@ class MainActivity : ComponentActivity() {
                     .put("ambiguous",e.ambiguous).put("eventTimestampNs",e.source.eventTimestampNs)
                     .put("firstFrameTimestampNs",e.source.firstFrameTimestampNs).put("secondFrameTimestampNs",e.source.secondFrameTimestampNs).put("missing",e.missing)
                     .put("classification",e.source.classification.name).put("classificationReason",e.source.classificationReason)
+                    .put("photoProfile",e.photoProfile).put("trackIds",org.json.JSONArray(e.source.trackIds)).put("trackState",e.source.trackState.name).put("reassociated",e.source.reassociated)
                 val photos=org.json.JSONArray()
                 for(p in e.photos) photos.put(org.json.JSONObject().put("offsetMs",p.offsetMs).put("requestedTimestampNs",p.requestedTimestampNs)
                     .put("frameId",p.frameId).put("frameTimestampNs",p.frameTimestampNs).put("effectiveOffsetMs",p.effectiveOffsetMs)
@@ -816,8 +874,9 @@ class MainActivity : ComponentActivity() {
             val array=org.json.JSONArray(file.readText())
             for(i in 0 until array.length()) {
                 val o=array.getJSONObject(i); val classification=runCatching { MotionClassification.valueOf(o.optString("classification")) }.getOrDefault(if(o.optBoolean("ambiguous")) MotionClassification.UNCERTAIN else MotionClassification.SINGLE_PASS)
-                val source=MotionEvent(o.getLong("sequence"),o.getLong("eventTimestampNs"),o.getLong("firstFrameTimestampNs"),o.getLong("secondFrameTimestampNs"),MotionDirection.valueOf(o.getString("direction")),o.getDouble("intensity"),o.getInt("regionCount"),o.getBoolean("ambiguous"),classification,o.optString("classificationReason"))
-                val e=StoredMotionEvent(o.getLong("sequence"),source,o.getLong("relativeNs"),o.getString("kind"),source.direction,source.intensity,source.regions,source.ambiguous,missing=o.optInt("missing"))
+                val trackArray=o.optJSONArray("trackIds") ?: org.json.JSONArray();val trackIds=(0 until trackArray.length()).mapNotNull { trackArray.optLong(it).takeIf { id -> id>0 } }
+                val source=MotionEvent(o.getLong("sequence"),o.getLong("eventTimestampNs"),o.getLong("firstFrameTimestampNs"),o.getLong("secondFrameTimestampNs"),MotionDirection.valueOf(o.getString("direction")),o.getDouble("intensity"),o.getInt("regionCount"),o.getBoolean("ambiguous"),classification,o.optString("classificationReason"),trackIds=trackIds,trackState=runCatching { TrackState.valueOf(o.optString("trackState")) }.getOrDefault(TrackState.CROSSED),reassociated=o.optBoolean("reassociated"))
+                val e=StoredMotionEvent(o.getLong("sequence"),source,o.getLong("relativeNs"),o.getString("kind"),source.direction,source.intensity,source.regions,source.ambiguous,missing=o.optInt("missing"),photoProfile=o.optString("photoProfile","STANDARD"))
                 val photos=o.getJSONArray("photos")
                 for(j in 0 until photos.length()) { val p=photos.getJSONObject(j); val fileRef=File(eventImageDirectory,p.getString("file")); if(fileRef.exists()) e.photos.add(StoredPhoto(p.getInt("offsetMs"),p.getLong("requestedTimestampNs"),p.getLong("frameId"),p.getLong("frameTimestampNs"),p.getDouble("effectiveOffsetMs"),p.getDouble("errorMs"),p.getLong("jpegNs"),fileRef,p.optBoolean("reused"),if(p.isNull("diagnostic")) null else readDiagnostic(p.getJSONObject("diagnostic")))) }
                 val requests=o.optJSONArray("requests") ?: org.json.JSONArray()
@@ -834,17 +893,17 @@ class MainActivity : ComponentActivity() {
     }
     private fun diagnosticToJson(d:MotionFrameDiagnostic):org.json.JSONObject {
         val zone=org.json.JSONArray(listOf(d.zone.left,d.zone.top,d.zone.right,d.zone.bottom))
-        val regions=org.json.JSONArray(); d.regions.forEach { regions.put(org.json.JSONObject().put("id",it.temporaryId).put("left",it.left).put("top",it.top).put("right",it.right).put("bottom",it.bottom).put("intensity",it.intensity).put("area",it.areaPercent)) }
-        val events=org.json.JSONArray(); d.events.forEach { events.put(org.json.JSONObject().put("id",it.id).put("timestamp",it.eventTimestampNs).put("direction",it.direction.name).put("x",it.crossingX).put("y",it.crossingY).put("classification",it.classification.name)) }
+        val regions=org.json.JSONArray(); d.regions.forEach { regions.put(org.json.JSONObject().put("id",it.temporaryId).put("left",it.left).put("top",it.top).put("right",it.right).put("bottom",it.bottom).put("intensity",it.intensity).put("area",it.areaPercent).put("state",it.state.name)) }
+        val events=org.json.JSONArray(); d.events.forEach { events.put(org.json.JSONObject().put("id",it.id).put("timestamp",it.eventTimestampNs).put("direction",it.direction.name).put("x",it.crossingX).put("y",it.crossingY).put("classification",it.classification.name).put("trackIds",org.json.JSONArray(it.trackIds)).put("trackState",it.trackState.name).put("reassociated",it.reassociated)) }
         return org.json.JSONObject().put("zone",zone).put("lineAxis",d.lineAxis.name).put("linePosition",d.linePosition).put("regions",regions).put("events",events)
             .put("imageWidth",d.imageWidth).put("imageHeight",d.imageHeight).put("rotation",d.rotation).put("previewWidth",d.previewWidth).put("previewHeight",d.previewHeight).put("sensorTimestampNs",d.sensorTimestampNs)
     }
     private fun readDiagnostic(o:org.json.JSONObject):MotionFrameDiagnostic {
         val z=o.getJSONArray("zone"); val zone=NormalizedZone(z.getDouble(0).toFloat(),z.getDouble(1).toFloat(),z.getDouble(2).toFloat(),z.getDouble(3).toFloat())
         val regionsJson=o.getJSONArray("regions"); val regions=ArrayList<MotionRegion>()
-        for(i in 0 until regionsJson.length()) { val r=regionsJson.getJSONObject(i); regions.add(MotionRegion(r.getLong("id"),r.getDouble("left").toFloat(),r.getDouble("top").toFloat(),r.getDouble("right").toFloat(),r.getDouble("bottom").toFloat(),r.getDouble("intensity"),r.getDouble("area"))) }
+        for(i in 0 until regionsJson.length()) { val r=regionsJson.getJSONObject(i); regions.add(MotionRegion(r.getLong("id"),r.getDouble("left").toFloat(),r.getDouble("top").toFloat(),r.getDouble("right").toFloat(),r.getDouble("bottom").toFloat(),r.getDouble("intensity"),r.getDouble("area"),runCatching { TrackState.valueOf(r.optString("state")) }.getOrDefault(TrackState.TRACKING))) }
         val eventsJson=o.getJSONArray("events"); val eventList=ArrayList<MotionEvent>()
-        for(i in 0 until eventsJson.length()) { val e=eventsJson.getJSONObject(i); val classification=MotionClassification.valueOf(e.getString("classification")); eventList.add(MotionEvent(e.getLong("id"),e.getLong("timestamp"),e.getLong("timestamp"),e.getLong("timestamp"),MotionDirection.valueOf(e.getString("direction")),0.0,regions.size,classification!=MotionClassification.SINGLE_PASS,classification,"",e.getDouble("x").toFloat(),e.getDouble("y").toFloat())) }
+        for(i in 0 until eventsJson.length()) { val e=eventsJson.getJSONObject(i); val classification=MotionClassification.valueOf(e.getString("classification"));val ids=e.optJSONArray("trackIds")?:org.json.JSONArray();eventList.add(MotionEvent(e.getLong("id"),e.getLong("timestamp"),e.getLong("timestamp"),e.getLong("timestamp"),MotionDirection.valueOf(e.getString("direction")),0.0,regions.size,classification!=MotionClassification.SINGLE_PASS,classification,"",e.getDouble("x").toFloat(),e.getDouble("y").toFloat(),(0 until ids.length()).map { ids.getLong(it) },runCatching { TrackState.valueOf(e.optString("trackState")) }.getOrDefault(TrackState.CROSSED),e.optBoolean("reassociated"))) }
         return MotionFrameDiagnostic(zone,MotionLineAxis.valueOf(o.getString("lineAxis")),o.getDouble("linePosition").toFloat(),regions,eventList,o.getInt("imageWidth"),o.getInt("imageHeight"),o.getInt("rotation"),o.getInt("previewWidth"),o.getInt("previewHeight"),o.getLong("sensorTimestampNs"))
     }
 
@@ -860,7 +919,9 @@ class MainActivity : ComponentActivity() {
                 val row=LinearLayout(this@MainActivity).apply { orientation=LinearLayout.HORIZONTAL; setPadding(dp(6),dp(6),dp(6),dp(6)) }
                 val thumb=ImageView(this@MainActivity).apply { scaleType=ImageView.ScaleType.CENTER_CROP; layoutParams=LinearLayout.LayoutParams(dp(72),dp(60)); e.photos.firstOrNull()?.let { setImageBitmap(BitmapFactory.decodeFile(it.file.absolutePath)) } }
                 row.addView(thumb)
-                row.addView(TextView(this@MainActivity).apply { text="#${e.sequence} +${formatMillis(e.relativeNs)} ${e.kind}\n${e.direction} intensitÃ =${"%.2f".format(e.intensity)} regioni=${e.regionCount} ambigua=${e.ambiguous} foto=${e.photos.size} mancanti=${e.missing}"; setPadding(dp(8),0,0,0) })
+                val previous=snapshot.getOrNull(position-1)
+                val comparison=previous?.let { "Δ=${formatMillis(e.source.eventTimestampNs-it.source.eventTimestampNs)} · ${it.direction} → ${e.direction}" } ?: "primo evento"
+                row.addView(TextView(this@MainActivity).apply { text="#${e.sequence} +${formatMillis(e.relativeNs)} ${e.kind}\n${e.direction} · $comparison · profilo=${e.photoProfile}\ntracce=${e.source.trackIds} riassociata=${e.source.reassociated} · ${e.source.classificationReason}\nfoto=${e.photos.size} mancanti=${e.missing}"; setPadding(dp(8),0,0,0) })
                 return row
             }
         }
@@ -869,7 +930,7 @@ class MainActivity : ComponentActivity() {
             .setNeutralButton("Cancella prove") { _,_ -> confirmClearTrials() }.setPositiveButton("Chiudi",null).show()
     }
     private fun showEventDetail(event: StoredMotionEvent) {
-        if(event.photos.isEmpty()) { AlertDialog.Builder(this).setMessage("Evento #${event.sequence}: nessuna immagine disponibile; mancanti=${event.missing}").setPositiveButton("OK",null).show(); return }
+        if(event.photos.isEmpty()) { AlertDialog.Builder(this).setMessage("Evento #${event.sequence}: nessuna immagine disponibile; profilo=${event.photoProfile}; mancanti=${event.missing}\n"+event.requests.joinToString("\n") { "${it.offsetMs}ms: ${it.status} ${it.reason ?: ""}" }).setPositiveButton("OK",null).show(); return }
         var index=event.photos.indices.minByOrNull { kotlin.math.abs(event.photos[it].offsetMs) } ?: 0
         val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(8),dp(8),dp(8),dp(8)) }
         val view=ImageView(this).apply { adjustViewBounds=true; scaleType=ImageView.ScaleType.FIT_CENTER }
@@ -883,9 +944,9 @@ class MainActivity : ComponentActivity() {
             overlay.bitmapWidth=bitmap?.width ?: 1; overlay.bitmapHeight=bitmap?.height ?: 1
             overlay.data=p.diagnostic?.let(PhotoDiagnosticMapping::map); overlay.invalidate()
             requestInfo.text=event.requests.joinToString("\n") { r -> "offset ${r.offsetMs}ms · richiesto=${r.requestedTimestampNs} · selezionato=${r.selectedTimestampNs ?: "n/d"} · errore=${r.errorMs?.let { "%.3f ms".format(it) } ?: "n/d"} · ${r.status}${r.reason?.let { " ($it)" } ?: ""}${if(r.reused) " · JPEG condiviso" else ""}" }
-            info.text="Evento #${event.sequence} · foto ${index+1}/${event.photos.size}\nframe=${p.frameId} ts=${p.frameTimestampNs}\noffset richiesto=${p.offsetMs}ms effettivo=${"%.3f".format(p.effectiveOffsetMs)}ms errore=${"%.3f".format(p.errorMs)}ms JPEG=${formatMillis(p.jpegNs)}"
+            info.text="Evento #${event.sequence} · foto ${index+1}/${event.photos.size} · profilo=${event.photoProfile}\ntracce=${event.source.trackIds} direzione=${event.direction} riassociata=${event.source.reassociated}\n${event.source.classification}: ${event.source.classificationReason}\nframe=${p.frameId} ts=${p.frameTimestampNs}\noffset richiesto=${p.offsetMs}ms effettivo=${"%.3f".format(p.effectiveOffsetMs)}ms errore=${"%.3f".format(p.errorMs)}ms JPEG=${formatMillis(p.jpegNs)}"
         }
-        view.setOnTouchListener(ZoomTouchListener(view))
+        view.setOnTouchListener(ZoomTouchListener(view) { scale -> overlay.scaleX=scale;overlay.scaleY=scale })
         root.addView(imageFrame,LinearLayout.LayoutParams(-1,dp(360))); root.addView(info)
         root.addView(requestInfo)
         root.addView(Button(this).apply { text="Mostra/nascondi overlay diagnostico"; setOnClickListener { overlay.visibility=if(overlay.visibility==View.VISIBLE) View.GONE else View.VISIBLE } })
@@ -942,7 +1003,7 @@ class MainActivity : ComponentActivity() {
             val elapsedNow=if(active) now-sessionStart else frozenDurationNs
             val effectiveFps=if(elapsedNow>0) synchronized(statsLock) { (processed-startProcessed)*1e9/elapsedNow } else 0.0
             val counts=synchronized(eventLock) { Pair(events.sumOf { e -> e.requests.count { it.offsetMs==0 && it.status==PhotoRequestStatus.SAVED } },events.sumOf { it.photos.size }) }
-            panel.text = "F: ${if(autoDetecting) "rilevamento attivo" else "fermo"} · eventi=${eventSequence.get()} candidati=${candidateEvents.get()} confermati=${confirmedEvents.get()} ambigui=${ambiguousEvents.get()} · immagini ${imagesObtained.get()}/${imageRequests.get()} mancanti=${missingImages.get()} · codaJPEG=${jpegExecutor.queue.size}"
+            panel.text = "F: ${if(autoDetecting) "rilevamento attivo" else "fermo"} · eventi=${eventSequence.get()} candidati=${candidateEvents.get()} confermati=${confirmedEvents.get()} ambigui=${ambiguousEvents.get()} · immagini ${imagesObtained.get()}/${imageRequests.get()} mancanti=${missingImages.get()} · profilo=${photoProfile.selectedItemPosition.let { if(it<PhotoProfile.entries.size) PhotoProfile.entries[it].name else "Personalizzato" }} · JPEG ${jpegTaskSlots.inFlight()}/30"
             panel.append(" · analisi media=${ms?.let { formatMillis(it.mean) } ?: "n/d"} P95=${ms?.let { formatMillis(it.p95) } ?: "n/d"} max=${ms?.let { formatMillis(it.max) } ?: "n/d"} regioniScartate=${droppedMotionRegions.get()}")
             panel.append(" FPS=${formatFps(effectiveFps)} singoli=${singleEvents.get()} incerti=${uncertainEvents.get()} fotoCentrali=${counts.first}/${eventSequence.get()} fotoTotali=${counts.second}/${imageRequests.get()}")
             return
@@ -972,16 +1033,29 @@ class MainActivity : ComponentActivity() {
             val runtimeStats = Debug.getRuntimeStats()
             append("GC count=${runtimeStats["art.gc.gc-count"] ?: "n/d"} pause=${runtimeStats["art.gc.gc-time"] ?: "n/d"}ms | CaptureResult=${snapshot.captureResults} correlati=${snapshot.correlated} gapFrameNumberCorrelati=${snapshot.frameHoles} ringLockWait=${formatMillis(snapshot.ringWaitNs)} jpegBusy=$jpegBusy codaJPEG=${jpegExecutor.queue.size}\n")
             val motionStats=synchronized(statsLock) { stats(motionAnalysisNs) }
-            append("Movimento analisi media=${motionStats?.let { formatMillis(it.mean) } ?: "n/d"} P95=${motionStats?.let { formatMillis(it.p95) } ?: "n/d"} max=${motionStats?.let { formatMillis(it.max) } ?: "n/d"} · candidati=${candidateEvents.get()} confermati=${confirmedEvents.get()} ambigui=${ambiguousEvents.get()} regioniScartate=${droppedMotionRegions.get()} · immagini richieste/ottenute=${imageRequests.get()}/${imagesObtained.get()} mancanti=${missingImages.get()} · coda JPEG max=${maxJpegDepth.get()}\n")
+            append("Movimento analisi media=${motionStats?.let { formatMillis(it.mean) } ?: "n/d"} P95=${motionStats?.let { formatMillis(it.p95) } ?: "n/d"} max=${motionStats?.let { formatMillis(it.max) } ?: "n/d"} · candidati=${candidateEvents.get()} confermati=${confirmedEvents.get()} ambigui=${ambiguousEvents.get()} regioniScartate=${droppedMotionRegions.get()} · immagini richieste/ottenute=${imageRequests.get()}/${imagesObtained.get()} mancanti=${missingImages.get()}\n")
+            append("Coda JPEG: capacità=${JpegQueuePolicy.CAPACITY} (riserva accessorie=${JpegQueuePolicy.ACCESSORY_LIMIT}, ${JpegQueuePolicy.CENTRAL_RESERVE} slot centrali) occupazione=${jpegTaskSlots.inFlight()} massimo=${maxJpegDepth.get()} rifiutiCentro=${jpegRejectedCenter.get()} rifiutiAccessori=${jpegRejectedAccessory.get()} centraliFallite=${centerPhotoFailed.get()} accessorieFallite=${accessoryPhotoFailed.get()} attesaMedia=${if(jpegWaitSamples.get()>0) formatMillis(jpegWaitTotalNs.get().toDouble()/jpegWaitSamples.get()) else "n/d"} attesaMassima=${formatMillis(jpegWaitMaxNs.get())} JPEGriusati=${jpegReusedCount.get()} byteFrameProtetti=${protectedFrameBytes.get()}\n")
             val central=synchronized(eventLock) { events.sumOf { e -> e.requests.count { it.offsetMs==0 && it.status==PhotoRequestStatus.SAVED } } }
-            append("Eventi: singoli=${singleEvents.get()} possibiliGruppi=${ambiguousEvents.get()} incerti=${uncertainEvents.get()} · foto centrali=$central/${eventSequence.get()} · JPEG totali=${imagesObtained.get()}/${imageRequests.get()}\n")
+            val directionCounts=synchronized(eventLock) { events.groupingBy { it.direction }.eachCount() }
+            val failures=synchronized(eventLock) { events.flatMap { it.requests }.filter { it.status==PhotoRequestStatus.FAILED }.groupingBy { it.reason ?: PhotoFailureReason.TIMEOUT }.eachCount() }
+            append("Eventi: singoli=${singleEvents.get()} possibiliGruppi=${ambiguousEvents.get()} incerti=${uncertainEvents.get()} direzioni=$directionCounts · foto centrali=$central/${eventSequence.get()} · JPEG totali=${imagesObtained.get()}/${imageRequests.get()} · fallimenti=$failures\n")
+            val appInfo=packageManager.getPackageInfo(packageName,0)
+            val versionCode=if(android.os.Build.VERSION.SDK_INT>=28) appInfo.longVersionCode else appInfo.versionCode.toLong()
+            append("Profilo fotografico=${photoProfile.selectedItemPosition.let { if(it<PhotoProfile.entries.size) PhotoProfile.entries[it].name else "Personalizzato" }} offset=$activePhotoOffsets · APK=${appInfo.versionName} ($versionCode) · tracce create=${detector.totalTracksCreated} riassociate=${detector.totalReassociations} · duplicati soppressi=0 (nessun cooldown; evidenze mantenute per traccia)\n")
             append("Perdite stimate: non deducibili con certezza; confrontare gap timestamp sorgente e callback.\n")
             append("Gap temporali >100 ms (ultimi ${snapshot.gaps.size}):\n")
             append(snapshot.gaps.joinToString("\n") { "t+=${formatMillis(it.relativeNs)} gap=${formatMillis(it.intervalNs)} modo=${it.mode} copiaPrec=${formatMillis(it.previousCopyNs)} proxyPrec=${formatMillis(it.previousProxyHoldNs)} JPEGbusy=${it.jpegBusy} coda=${it.jpegQueueDepth} attesa=${formatMillis(it.measuredWaitNs)}" })
             append("\nJPEG:\n${synchronized(jpegResults) { jpegResults.takeLast(8).joinToString("\n") }}\nStress:\n${synchronized(stressResults) { stressResults.takeLast(5).joinToString("\n") }}")
         }; panel.text = text
     }
-    private fun copySummary() { copyText("Native camera spike",panel.text.toString()) }
+    private fun copySummary() {
+        val previous=detailedDiagnostics
+        detailedDiagnostics=true
+        render()
+        copyText("Native camera spike",panel.text.toString())
+        detailedDiagnostics=previous
+        panel.visibility=if(mode.selectedItemPosition==5 && !previous) View.GONE else View.VISIBLE
+    }
     override fun onPause() { super.onPause(); if (active) { autoDetecting=false; stopCapture(); status("Acquisizione interrotta dal lifecycle; durata congelata") } }
     override fun onDestroy() { autoDetecting=false; cameraExecutor.shutdown(); jpegExecutor.shutdown(); photoScheduler.shutdown(); eventIoExecutor.shutdown(); super.onDestroy() }
 }

@@ -9,6 +9,7 @@ import kotlin.math.min
 enum class MotionLineAxis { VERTICAL, HORIZONTAL }
 enum class MotionDirection { LEFT_TO_RIGHT, RIGHT_TO_LEFT, TOP_TO_BOTTOM, BOTTOM_TO_TOP, BOTH, UNKNOWN }
 enum class MotionReadiness { CALIBRATING, READY, CANDIDATE, CONFIRMED }
+enum class TrackState { NEW, TRACKING, APPROACHING, CROSSED, EXITING, LOST }
 
 object PreviewCoordinateMapper {
     fun previewToImage(u0: Float,v0: Float,w: Int,h: Int,rotation: Int,viewWidth: Int,viewHeight: Int): Pair<Float,Float> {
@@ -49,17 +50,21 @@ data class MotionConfig(
     val pixelThreshold: Int get() = (36 - sensitivity * .27).toInt().coerceIn(7, 34)
 }
 
-data class MotionRegion(val temporaryId: Long, val left: Float, val top: Float, val right: Float, val bottom: Float, val intensity: Double, val areaPercent: Double)
+data class MotionRegion(val temporaryId: Long, val left: Float, val top: Float, val right: Float, val bottom: Float, val intensity: Double, val areaPercent: Double, val state: TrackState = TrackState.TRACKING)
 data class MotionEvent(
     val id: Long, val eventTimestampNs: Long, val firstFrameTimestampNs: Long, val secondFrameTimestampNs: Long,
     val direction: MotionDirection, val intensity: Double, val regions: Int, val ambiguous: Boolean,
     val classification: MotionClassification = if (ambiguous) MotionClassification.UNCERTAIN else MotionClassification.SINGLE_PASS,
-    val classificationReason: String = "", val crossingX: Float = .5f, val crossingY: Float = .5f
+    val classificationReason: String = "", val crossingX: Float = .5f, val crossingY: Float = .5f,
+    val trackIds: List<Long> = emptyList(), val trackState: TrackState = TrackState.CROSSED,
+    val reassociated: Boolean = false
 )
 data class MotionFrameResult(val readiness: MotionReadiness, val regions: List<MotionRegion>, val events: List<MotionEvent>, val intensity: Double, val globalLightingChange: Boolean, val analysisNs: Long, val droppedRegions:Int=0)
 
 /** Fixed-grid adaptive luminance detector. It reads Y directly and reuses all large work arrays. */
 class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
+    @Volatile var totalTracksCreated: Long = 0; private set
+    @Volatile var totalReassociations: Long = 0; private set
     @Volatile var config: MotionConfig = initialConfig
         set(value) {
             val reset = field.zone != value.zone || field.sampleStep != value.sampleStep
@@ -78,11 +83,13 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
         var hits = 0; var misses = 0; var crossed = false; var pendingEventNs = 0L; var pendingFirstNs = 0L
         var pendingSecondNs = 0L; var lastTimestampNs = 0L
         var pendingDirection = MotionDirection.UNKNOWN; var intensity = 0.0; var area = 0.0
+        var left=0f; var top=0f; var right=0f; var bottom=0f; var vx=0f; var vy=0f
+        var stableSide=0; var state=TrackState.NEW; var reassociated=false
     }
     private data class RawZone(val l: Int, val t: Int, val r: Int, val b: Int, val lineIsVertical: Boolean, val line: Float)
     private data class Component(val x: Float, val y: Float, val l: Int, val t: Int, val r: Int, val b: Int, val strength: Double, val area: Double)
 
-    @Synchronized fun resetModel() { bgInitialized = false; calibrationStartNs = 0; tracks.forEach { it.active = false; it.hits = 0; it.misses = 0; it.crossed = false } }
+    @Synchronized fun resetModel() { bgInitialized = false; calibrationStartNs = 0; totalTracksCreated=0;totalReassociations=0;tracks.forEach { it.active = false; it.hits = 0; it.misses = 0; it.crossed = false } }
 
     @Synchronized fun processY(buffer: ByteBuffer, rowStride: Int, pixelStride: Int, imageWidth: Int, imageHeight: Int,
                                rotationDegrees: Int, viewWidth: Int, viewHeight: Int, timestampNs: Long): MotionFrameResult {
@@ -142,36 +149,53 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
         val matched = BooleanArray(tracks.size)
         var droppedRegions=0
         for (component in components) {
-            var nearest=-1; var nearestDistance=.035f
+            var nearest=-1; var nearestCost=Float.POSITIVE_INFINITY
             for(i in tracks.indices) if(tracks[i].active && !matched[i]) {
-                val dx=tracks[i].x-component.x; val dy=tracks[i].y-component.y; val distance=dx*dx+dy*dy
-                if(distance<nearestDistance) { nearestDistance=distance; nearest=i }
+                val tr=tracks[i]
+                val dt=((timestampNs-tr.lastTimestampNs).coerceAtLeast(1L)/33_333_333f).coerceAtMost(9f)
+                val px=tr.x+tr.vx*dt; val py=tr.y+tr.vy*dt
+                val dx=px-component.x; val dy=py-component.y
+                val scale=max(.035f, max(tr.right-tr.left,tr.bottom-tr.top)*.9f + tr.misses*.012f)
+                val distance=(dx*dx+dy*dy)/(scale*scale)
+                val overlap=boxIou(tr.left,tr.top,tr.right,tr.bottom,component.l.toFloat()/width,component.t.toFloat()/height,component.r.toFloat()/width,component.b.toFloat()/height)
+                val cost=distance-overlap*.8f
+                if(distance<4.0f && cost<nearestCost) { nearestCost=cost; nearest=i }
             }
             val match=nearest.takeIf { it>=0 }
             var trackIndex=match?:-1
             if(trackIndex<0) for(i in tracks.indices) if(!tracks[i].active || tracks[i].misses>8) { trackIndex=i; break }
             if(trackIndex<0) { droppedRegions++; continue }
             val tr = tracks[trackIndex]
-            if (match == null) { tr.id = nextTrackId++; tr.active = true; tr.hits = 0; tr.crossed = false; tr.pendingEventNs = 0; tr.x = component.x; tr.y = component.y; tr.lastTimestampNs = timestampNs }
+            if (match == null) { totalTracksCreated++;tr.id = nextTrackId++; tr.active = true; tr.hits = 0; tr.crossed = false; tr.pendingEventNs = 0; tr.x = component.x; tr.y = component.y; tr.vx=0f;tr.vy=0f;tr.stableSide=0;tr.reassociated=false;tr.state=TrackState.NEW;tr.lastTimestampNs = timestampNs }
             matched[trackIndex] = true
             tr.previousX = tr.x; tr.previousY = tr.y
             val priorTimestampNs = tr.lastTimestampNs
             val wasTracked = tr.hits > 0
-            tr.x = component.x; tr.y = component.y; tr.hits++; tr.misses = 0; tr.intensity = component.strength; tr.area = component.area
+            val wasMissing=tr.misses>0
+            val oldX=tr.x;val oldY=tr.y
+            tr.x = component.x; tr.y = component.y; tr.vx=tr.vx*.45f+(tr.x-oldX)*.55f;tr.vy=tr.vy*.45f+(tr.y-oldY)*.55f
+            tr.hits++; tr.misses = 0; tr.intensity = component.strength; tr.area = component.area
+            tr.left=component.l.toFloat()/width;tr.top=component.t.toFloat()/height;tr.right=component.r.toFloat()/width;tr.bottom=component.b.toFloat()/height
+            if(wasMissing) { tr.reassociated=true;totalReassociations++ }
             val previousSide = if (zone.lineIsVertical) tr.previousX - zone.line else tr.previousY - zone.line
             val currentSide = if (zone.lineIsVertical) tr.x - zone.line else tr.y - zone.line
-            if (wasTracked && !tr.crossed && tr.pendingEventNs == 0L && previousSide * currentSide <= 0f && previousSide != currentSide) {
+            val hysteresis=.012f
+            val priorStableSide=tr.stableSide
+            val currentStableSide=if(abs(currentSide)>hysteresis) if(currentSide<0) -1 else 1 else 0
+            if(currentStableSide!=0) tr.stableSide=currentStableSide
+            tr.state=when { tr.misses>0->TrackState.LOST; abs(currentSide)<=hysteresis->TrackState.APPROACHING; tr.crossed->TrackState.EXITING; tr.hits<2->TrackState.NEW; else->TrackState.TRACKING }
+            if (wasTracked && tr.pendingEventNs == 0L && priorStableSide!=0 && currentStableSide!=0 && currentStableSide!=priorStableSide) {
                 val ratio = (abs(previousSide) / (abs(previousSide) + abs(currentSide))).coerceIn(0f, 1f)
                 tr.pendingEventNs = priorTimestampNs + ((timestampNs - priorTimestampNs) * ratio).toLong()
                 tr.pendingFirstNs = priorTimestampNs
                 tr.pendingSecondNs = timestampNs
-                tr.pendingDirection = direction(previousSide, currentSide, zone.lineIsVertical)
+                tr.pendingDirection = direction(priorStableSide.toFloat(), currentStableSide.toFloat(), zone.lineIsVertical)
             }
             tr.lastTimestampNs = timestampNs
             val rawBounds = intArrayOf(component.l, component.t, component.r, component.b)
             val displayBounds = rawBoundsToView(rawBounds, imageWidth, imageHeight, rotationDegrees, viewWidth, viewHeight)
-            outputRegions.add(MotionRegion(tr.id, displayBounds[0], displayBounds[1], displayBounds[2], displayBounds[3], component.strength, component.area * 100.0 / (spanW.toDouble() * spanH)))
-            if (tr.hits >= c.confirmationFrames && tr.pendingEventNs != 0L && !tr.crossed) {
+            outputRegions.add(MotionRegion(tr.id, displayBounds[0], displayBounds[1], displayBounds[2], displayBounds[3], component.strength, component.area * 100.0 / (spanW.toDouble() * spanH),tr.state))
+            if (tr.hits >= c.confirmationFrames && tr.pendingEventNs != 0L) {
                 val wanted = c.direction == MotionDirection.BOTH || c.direction == tr.pendingDirection
                 if (wanted) {
                     val classification = MotionClassifier.classify(components.size, tr.hits,
@@ -181,14 +205,15 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
                     val crossY = if (zone.lineIsVertical) tr.previousY + (tr.y - tr.previousY) * ratio else zone.line
                     events.add(MotionEvent(nextEventId++, tr.pendingEventNs, tr.pendingFirstNs, tr.pendingSecondNs, tr.pendingDirection,
                         tr.intensity, components.size, classification.classification != MotionClassification.SINGLE_PASS,
-                        classification.classification, classification.reason, crossX, crossY))
-                    tr.crossed = true
+                        classification.classification, classification.reason, crossX, crossY,listOf(tr.id),TrackState.CROSSED,tr.reassociated))
+                    tr.crossed = true;tr.state=TrackState.CROSSED
+                    tr.pendingEventNs=0L
                 }
             }
         }
         for (i in tracks.indices) if (tracks[i].active && !matched[i]) {
             tracks[i].misses++
-            if (tracks[i].misses > 8) { tracks[i].active = false; tracks[i].hits = 0 }
+            if (tracks[i].misses > 12) { tracks[i].active = false; tracks[i].hits = 0; tracks[i].state=TrackState.LOST }
         }
         val readiness = when { events.isNotEmpty() -> MotionReadiness.CONFIRMED; candidate -> MotionReadiness.CANDIDATE; else -> MotionReadiness.READY }
         return MotionFrameResult(readiness, outputRegions, events, meanDelta, global, System.nanoTime() - started,droppedRegions)
@@ -222,6 +247,11 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
         return result
     }
     private fun zoneArea(zone: RawZone) = max(1, zone.r - zone.l) * max(1, zone.b - zone.t)
+    private fun boxIou(al:Float,at:Float,ar:Float,ab:Float,bl:Float,bt:Float,br:Float,bb:Float):Float {
+        val iw=(min(ar,br)-max(al,bl)).coerceAtLeast(0f);val ih=(min(ab,bb)-max(at,bt)).coerceAtLeast(0f)
+        val inter=iw*ih;val union=(ar-al)*(ab-at)+(br-bl)*(bb-bt)-inter
+        return if(union<=0f) 0f else inter/union
+    }
     private fun direction(a: Float, b: Float, vertical: Boolean) = when {
         vertical && a < b -> MotionDirection.LEFT_TO_RIGHT
         vertical -> MotionDirection.RIGHT_TO_LEFT

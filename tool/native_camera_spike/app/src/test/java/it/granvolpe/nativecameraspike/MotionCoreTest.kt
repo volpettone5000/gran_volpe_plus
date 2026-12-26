@@ -38,6 +38,52 @@ class MotionCoreTest {
         assertTrue("events=$events",events.isNotEmpty())
         assertTrue(events.all { it.direction==MotionDirection.LEFT_TO_RIGHT && it.eventTimestampNs in it.firstFrameTimestampNs..it.secondFrameTimestampNs })
     }
+    @Test fun rightToLeftWalkAndBothRunningDirectionsProduceOneCrossing() {
+        val rightToLeft=moveAcross(detector(),reverse=true)
+        assertEquals(1,rightToLeft.size)
+        assertEquals(MotionDirection.RIGHT_TO_LEFT,rightToLeft.single().direction)
+        for(reverse in listOf(false,true)) {
+            val d=detector(); val all=mutableListOf<MotionEvent>()
+            val xs=if(reverse) listOf(225,195,165,135,105) else listOf(70,100,130,165,195)
+            xs.forEachIndexed { i,x -> all+=d.processY(frame(listOf(Box(x,84,x+58,156))),width,1,width,height,0,width,height,3_633_000_000L+i*16_666_667L).events }
+            assertEquals(1,all.size)
+            assertEquals(if(reverse) MotionDirection.RIGHT_TO_LEFT else MotionDirection.LEFT_TO_RIGHT,all.single().direction)
+        }
+    }
+    @Test fun persistentTrackCanCrossThenReturnAfterLeavingTheLine() {
+        val d=detector();val events=mutableListOf<MotionEvent>()
+        val diagnostics=mutableListOf<String>()
+        listOf(70,105,140,175,205,205,205,175,140,105,70).forEachIndexed { i,x ->
+            val result=d.processY(frame(listOf(Box(x,84,x+48,156))),width,1,width,height,0,width,height,3_633_000_000L+i*33_333_333L)
+            events+=result.events; diagnostics.add("$x ids=${result.regions.map { it.temporaryId }} events=${result.events.map { it.direction }}")
+        }
+        assertEquals("$diagnostics",2,events.size)
+        assertEquals(events[0].trackIds,events[1].trackIds)
+        assertEquals(MotionDirection.LEFT_TO_RIGHT,events[0].direction)
+        assertEquals(MotionDirection.RIGHT_TO_LEFT,events[1].direction)
+    }
+    @Test fun briefOcclusionReassociatesTheSameTrack() {
+        val d=detector();val events=mutableListOf<MotionEvent>()
+        val path=listOf(70,105,null,140,175,205,220)
+        path.forEachIndexed { i,x -> events+=d.processY(frame(x?.let { listOf(Box(it,84,it+48,156)) } ?: emptyList()),width,1,width,height,0,width,height,3_633_000_000L+i*33_333_333L).events }
+        assertEquals(1,events.size)
+        assertTrue(events.single().reassociated)
+        assertEquals(TrackState.CROSSED,events.single().trackState)
+    }
+    @Test fun sameTrackDoesNotDuplicateAtAbout267Or533Milliseconds() {
+        for(holdFrames in listOf(8,16)) {
+            val d=detector();val events=mutableListOf<MotionEvent>()
+            val path=mutableListOf(70,100,130,165,195)
+            repeat(holdFrames) { path+=if(it%2==0) 200 else 195 }
+            path.forEachIndexed { i,x -> events+=d.processY(frame(listOf(Box(x,84,x+48,156))),width,1,width,height,0,width,height,3_633_000_000L+i*33_333_333L).events }
+            assertEquals("holdFrames=$holdFrames",1,events.size)
+        }
+    }
+    @Test fun enteringAndLeavingOnTheSameSideDoesNotCountAsCrossing() {
+        val d=detector();val events=mutableListOf<MotionEvent>()
+        listOf(70,95,115,95,70).forEachIndexed { i,x -> events+=d.processY(frame(listOf(Box(x,84,x+48,156))),width,1,width,height,0,width,height,3_633_000_000L+i*33_333_333L).events }
+        assertTrue(events.isEmpty())
+    }
     @Test fun movementStoppingBeforeLineDoesNotBecomeCrossing() {
         val d=detector(); val events=mutableListOf<MotionEvent>()
         for((i,x) in listOf(60,82,100,106,108).withIndex()) events+=d.processY(frame(listOf(Box(x,90,x+48,150))),width,1,width,height,0,width,height,3_633_000_000L+i*33_333_333L).events
@@ -79,6 +125,21 @@ class MotionCoreTest {
         assertEquals(listOf(1_700_000_000L,1_850_000_000L,2_000_000_000L,2_150_000_000L,2_300_000_000L),plan.map { it.targetTimestampNs })
         assertEquals(150_000_000L,PhotoRequestPlanner.waitNs(plan[3].targetTimestampNs,2_000_000_000L))
         val gate=BoundedRequestGate(2); assertTrue(gate.tryAcquire()); assertTrue(gate.tryAcquire()); assertFalse(gate.tryAcquire()); gate.release(); assertTrue(gate.tryAcquire())
+    }
+    @Test fun jpegPriorityReservesCapacityForCentersAndOrdersNearestAccessoriesFirst() {
+        assertEquals(0,JpegQueuePolicy.priority(0))
+        assertTrue(JpegQueuePolicy.priority(-50)<JpegQueuePolicy.priority(100))
+        assertEquals(24,JpegQueuePolicy.ACCESSORY_LIMIT)
+        assertEquals(6,JpegQueuePolicy.CENTRAL_RESERVE)
+        assertTrue(JpegQueuePolicy.accessoryAllowed(23))
+        assertFalse(JpegQueuePolicy.accessoryAllowed(24))
+    }
+    @Test fun frameLeaseReleasesExactlyOnceAfterWorkerFailure() {
+        val bytes=ByteArray(12);var releases=0
+        val lease=FrameLease(SelectedFrame(BufferedFrame(1,10,10,2,2,bytes,true),0)) { releases++ }
+        try { throw IllegalStateException("synthetic encode failure") } catch(_:IllegalStateException) { } finally { lease.close() }
+        lease.close()
+        assertEquals(1,releases)
     }
     @Test fun previewMappingHonorsRotationAndFillCenterCrop() {
         val rotated=PreviewCoordinateMapper.previewToImage(.2f,.3f,1280,720,90,720,1280)
