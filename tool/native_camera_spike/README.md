@@ -131,6 +131,46 @@ Detection settings are separate from STANDARD/RAPIDO/SPRINT photo offsets. BASE,
 
 Session report values are in nanoseconds internally and converted once for display; mean, percentiles and frozen post-stop duration share that conversion. Mode F is named F in gap rows. Event counts and photo-success ratios filter by session UUID. Crossing-time order ignores confirmation and JPEG completion time; overlapping frame brackets can leave order uncertain. History rows distinguish confirmed geometric single-pass estimates, possible groups and events needing review. A generic motion region remains evidence, not proof of a person or official arrival. Direction-rejected crossings are counted separately as discarded; their detailed rejected track is not retained as a history event.
 
-The operator can save a session JSON locally under the app-specific Documents/diagnostics directory. ZIP export requires an explicit confirmation and contains that JSON plus available session photographs. Neither export uploads data. Event JSON includes source timestamps, track and crossing geometry, classification rationale, per-photo frame IDs/timestamps, selected offsets, request failures and detector/session configuration in the report text.
+On Android 10 and newer, session JSON and ZIP exports use MediaStore under Download/GranVolpePlus without broad storage permission. ZIP export requires confirmation. Export runs off the UI thread, shows progress, reports completion or error, and the last export can be shared from the Android share sheet. Event JSON includes source timestamps, track and crossing geometry, classification rationale, per-photo frame IDs/timestamps, selected offsets, request failures and detector/session configuration in the report text.
 
 Synthetic unit coverage includes coordinate right-angle rotations/crop, mapping and finite-line intersection, track occlusion and return, adjacent and five staggered subjects, queue leases, numeric validation, profile separation, unit conversion and session-local ranking. Unit tests cannot demonstrate CameraX crop alignment on the Redmi, foreground/background robustness, JPEG visibility for a particular crossing, or sub-2-ms physical throughput. The Redmi physical trial remains outstanding. For the next trial, use a rigid mount; record image/preview sizes, crop, rotation and line A/B; walk a clearly visible single subject across and back, then repeat with partial occlusion, two side-by-side people and five arrivals within 470 ms. Preserve each session report and JSON export, inspect original frame timestamps/IDs and compare order to an independent high-frame-rate reference. Treat uncertain and discarded counts separately and do not claim physical acceptance from JVM results.
+## 1.7-spike physical trial audit
+
+The supplied session JSON and photos were inspected before code changes. No personal photographs or archive contents are stored in this repository.
+
+### Demonstrated by the 1.6 export
+
+- 79 distinct saved JPEGs are 720x1280. The report says ImageAnalysis 1280x720, rotation 0, preview 720x840 and full normalized crop. These values do not prove that preview, analysis and JPEG coordinates share one transform.
+- 37 events: 21 single-pass estimates, 2 possible groups and 14 uncertain. All report previousSide=-1 and nextSide=1. There are 133 created tracks and 206 reassociations.
+- 185 photo requests yielded 122 saved photos; central photos were saved for 27/37 events. Failures: 32 ACQUISITION_STOPPED, 26 OUTSIDE_TOLERANCE, 5 TEMPORAL_GAP.
+- The mission brief lists 113 sensor gaps above 100 ms, maximum sensor gap 8607.809 ms and maximum callback gap 11928 ms. The embedded session JSON instead says 126 intervals above 100 ms and aggregate maxima 115341.822 ms sensor / 115365.778 ms callback. Its recent-gap list contains both the 8607.809 ms gap at t+101686.766 ms and a 115341.822 ms gap at t+222949.764 ms. The export has no pause timeline, so whether the 115 s interval was a deliberate suspension or an active acquisition gap is unknown. FPS=0.00 and duration=0.000 ms are inconsistent with 3047 processed callbacks and the nonzero timestamp intervals in the same report.
+- Events 36 and 37 are 1,005,202 ns apart, have distinct track IDs, and share the same saved frames. This does not establish whether the two tracks were two people or fragments of one motion.
+- Later saved images include an empty room. They show that some selected photos do not visibly contain a runner. The export lacks per-frame overlay evidence needed to determine which internal signal produced each event.
+
+### Hypotheses and missing evidence
+
+A rotation or crop mismatch is a credible cause of the apparent disagreement between visible movement and reported direction, but is not proven. CameraX preview transform metadata and per-frame mapping checks are absent. Adaptive background recovery, residual silhouettes, shadows, illumination changes, camera movement, fragmentation and incorrect reassociation are plausible false-event contributors; the supplied totals cannot separate them. The export has no full active/paused timeline, so it cannot attribute every long gap or all 32 stop failures to analyzer load, CameraX, lifecycle or deliberate stop. The ZIP alone cannot prove person identity or crossing direction.
+
+The 1.7 tracking gate now requires stable observations on the source side and actual observations beyond the crossing before confirmation. It retains the original interpolated crossing timestamp. Photo failure attribution now distinguishes a completed unbind from a timeout while draining. Final FPS and duration use frozen session values after stop. These changes still require physical validation.
+
+### COLLAUDO_FRONTALE starting profile
+
+The profile sets 4 px sampling, 24 px cells, sensitivity 60, minimum area 1%, three-frame confirmation, lower reference 85% and line hysteresis 0.020. It does not configure or confirm line geometry. Confirm the live preview arrow after mounting.
+
+### Next Redmi trial: expected outcomes
+
+| Trial | Expected |
+| --- | --- |
+| Empty room for 60 seconds | 0 arrivals |
+| 5 valid crossings | 5 arrivals |
+| 5 reverse crossings | 0 arrivals |
+| 5 forward-and-back passes | 5 arrivals |
+| Movement close to line without crossing | 0 arrivals |
+| Two people side by side | 2 arrivals or one group for review |
+| Two people with spacing | 2 arrivals |
+| Rotate phone before session | Settings retained; reconfirm geometry only if preview geometry changed |
+| Export ZIP | Accessible file in Download |
+
+Initial physical goals at 720p/30 FPS: central photos >=99%, total photos >=95%, no prolonged stall during active acquisition, sensor interval P95 near 33.33 ms and no empty-scene false arrival. These goals are not verified by unit tests. Use a rigid mount, test the valid and reverse directions separately, run the empty-room interval first and record whether each gap occurred during active capture, stop drain or lifecycle pause. Preserve the session report and inspect original photos alongside the live arrow and diagnostic overlay.
+
+Exports in 1.7 use Android MediaStore on Android 10 and newer. JSON and ZIP are written to Download/GranVolpePlus without broad storage permission; a progress indicator and completion/error result are shown. The last exported file can be sent through the Android share sheet. Public export on Android 9 and older is not implemented in this spike.

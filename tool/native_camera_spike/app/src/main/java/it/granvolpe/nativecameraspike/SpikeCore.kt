@@ -41,7 +41,7 @@ enum class PhotoProfile(val offsetsMs: List<Int>) {
 
 enum class PhotoRequestStatus { WAITING, LEASED, SAVED, FAILED }
 enum class PhotoPurpose { PASSAGE, IDENTIFICATION }
-enum class DetectionProfile { BASE, INTERNO, ESTERNO, PERSONALIZZATO }
+enum class DetectionProfile { BASE, INTERNO, ESTERNO, COLLAUDO_FRONTALE, PERSONALIZZATO }
 object NumericSettingPolicy {
     fun parseInteger(text:String,min:Int,max:Int):Int?=text.trim().toIntOrNull()?.takeIf { it in min..max }
     fun confirmationMillis(frames:Int,fps:Int):Double?=if(frames>0&&fps>0) frames*1000.0/fps else null
@@ -49,6 +49,9 @@ object NumericSettingPolicy {
 object DetectionProfiles {
     fun apply(profile:DetectionProfile,current:MotionConfig):MotionConfig {
         if(profile==DetectionProfile.PERSONALIZZATO) return current
+        if(profile==DetectionProfile.COLLAUDO_FRONTALE) return current.copy(
+            sampleStep=4,cellSize=24,sensitivity=60,minimumAreaPercent=1,
+            confirmationFrames=3,lowerReferencePercent=85,lineHysteresis=.02f)
         val base=MotionConfig()
         return current.copy(sampleStep=base.sampleStep,cellSize=base.cellSize,sensitivity=base.sensitivity,
             minimumAreaPercent=base.minimumAreaPercent,confirmationFrames=base.confirmationFrames,

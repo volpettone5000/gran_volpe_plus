@@ -19,7 +19,7 @@ class MotionCoreTest {
         return d
     }
     private fun moveAcross(d:MotionDetector, reverse:Boolean=false):List<MotionEvent> {
-        val all=mutableListOf<MotionEvent>(); val xs=if(reverse) listOf(225,195,165,135,105) else listOf(70,100,130,165,195)
+        val all=mutableListOf<MotionEvent>(); val xs=if(reverse) listOf(225,195,165,135,105,75) else listOf(70,100,130,165,195,225)
         for((i,x) in xs.withIndex()) all += d.processY(frame(listOf(Box(x,84,x+58,156))),width,1,width,height,0,width,height,3_633_000_000L+i*33_333_333L).events
         return all
     }
@@ -44,7 +44,7 @@ class MotionCoreTest {
         assertEquals(MotionDirection.RIGHT_TO_LEFT,rightToLeft.single().direction)
         for(reverse in listOf(false,true)) {
             val d=detector(); val all=mutableListOf<MotionEvent>()
-            val xs=if(reverse) listOf(225,195,165,135,105) else listOf(70,100,130,165,195)
+            val xs=if(reverse) listOf(225,195,165,135,105,75) else listOf(70,100,130,165,195,225)
             xs.forEachIndexed { i,x -> all+=d.processY(frame(listOf(Box(x,84,x+58,156))),width,1,width,height,0,width,height,3_633_000_000L+i*16_666_667L).events }
             assertEquals(1,all.size)
             assertEquals(if(reverse) MotionDirection.RIGHT_TO_LEFT else MotionDirection.LEFT_TO_RIGHT,all.single().direction)
@@ -88,6 +88,23 @@ class MotionCoreTest {
         val d=detector(); val events=mutableListOf<MotionEvent>()
         for((i,x) in listOf(60,82,100,106,108).withIndex()) events+=d.processY(frame(listOf(Box(x,90,x+48,150))),width,1,width,height,0,width,height,3_633_000_000L+i*33_333_333L).events
         assertTrue(events.isEmpty())
+    }
+    @Test fun crossingNeedsStableProvenanceAndTwoObservedFramesPastLine() {
+        val d=detector(); val events=mutableListOf<MotionEvent>()
+        val xs=listOf(70,100,130,195)
+        xs.forEachIndexed { i,x -> events+=d.processY(frame(listOf(Box(x,84,x+58,156))),width,1,width,height,0,width,height,3_633_000_000L+i*33_333_333L).events }
+        assertTrue("one observation beyond the line must remain pending: $events",events.isEmpty())
+        events+=d.processY(frame(listOf(Box(215,84,273,156))),width,1,width,height,0,width,height,3_633_000_000L+4*33_333_333L).events
+        assertEquals(1,events.size)
+        assertTrue(events.single().eventTimestampNs in events.single().firstFrameTimestampNs..events.single().secondFrameTimestampNs)
+    }
+    @Test fun returnAcrossLineCancelsTheEarlierUnconfirmedCandidate() {
+        val d=detector();val events=mutableListOf<MotionEvent>()
+        listOf(70,100,130,195,130,100,70).forEachIndexed { i,x ->
+            events+=d.processY(frame(listOf(Box(x,84,x+58,156))),width,1,width,height,0,width,height,3_633_000_000L+i*33_333_333L).events
+        }
+        assertTrue(events.isEmpty())
+        assertEquals(1L,d.insufficientEvidenceCrossings)
     }
     @Test fun oppositeDirectionIsFiltered() { assertTrue(moveAcross(detector(MotionDirection.LEFT_TO_RIGHT),reverse=true).isEmpty()) }
     @Test fun twoSeparatedObjectsRemainTwoRegions() {
@@ -210,6 +227,12 @@ class MotionCoreTest {
         assertEquals(listOf(-200,-100,0,100,200),PhotoProfile.RAPIDO.offsetsMs)
         assertEquals(listOf(-100,-50,0,50,100),PhotoProfile.SPRINT.offsetsMs)
         assertEquals(listOf(0,-50,50,-100,100),PhotoCapturePolicy.prioritizeOffsets(PhotoProfile.SPRINT.offsetsMs))
+    }
+    @Test fun frontalTrialProfileUsesDocumentedConservativeTemporalSettings() {
+        val config=DetectionProfiles.apply(DetectionProfile.COLLAUDO_FRONTALE,MotionConfig())
+        assertEquals(4,config.sampleStep);assertEquals(24,config.cellSize);assertEquals(60,config.sensitivity)
+        assertEquals(1,config.minimumAreaPercent);assertEquals(3,config.confirmationFrames)
+        assertEquals(85,config.lowerReferencePercent);assertEquals(.02f,config.lineHysteresis,.0001f)
     }
     @Test fun centerPhotoHasFirstPriorityAndOffsetErrorUsesRequestedSign() {
         assertEquals(listOf(0,-150,150,-300,300),PhotoCapturePolicy.prioritizeOffsets(PhotoProfile.STANDARD.offsetsMs))

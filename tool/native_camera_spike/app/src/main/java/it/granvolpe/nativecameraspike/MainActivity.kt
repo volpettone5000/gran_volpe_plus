@@ -5,6 +5,9 @@ import android.Manifest
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.ContentValues
+import android.content.Intent
+import android.net.Uri
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.graphics.ImageFormat
@@ -19,6 +22,7 @@ import android.hardware.camera2.TotalCaptureResult
 import android.os.Debug
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
@@ -129,6 +133,7 @@ class MainActivity : ComponentActivity() {
     private var detailedDiagnostics = true
     private var autoDetecting = false
     @Volatile private var stopping = false
+    @Volatile private var acquisitionUnbound = false
     @Volatile private var cachedMotionStats: Percentiles? = null
     @Volatile private var activePhotoOffsets = listOf(-300,-150,0,150,300)
     @Volatile private var activeStorageLimitMiB = 512L
@@ -193,6 +198,10 @@ class MainActivity : ComponentActivity() {
     private var sessionStart = 0L; private var lastUi = 0L
     private var frozenDurationNs = 0L
     private var startProcessed = 0L
+    private var frozenProcessed = 0L
+    @Volatile private var lastExportUri: Uri? = null
+    @Volatile private var lastExportMime: String? = null
+    @Volatile private var stopRequestedElapsedNs = 0L
     @Volatile private var lastLumaMean = Double.NaN
     private var actualSize = "—"; private var previewSize = "—"; private var requestedFps = "Auto"; private var fpsRanges = "—"; private var timestampSource = "—"
     private var appliedFps = "Auto (CameraX)"; @Volatile private var observedFps = "in attesa di CaptureResult"
@@ -303,6 +312,7 @@ class MainActivity : ComponentActivity() {
         historyBody.addView(Button(this).apply { text="Storico eventi";setOnClickListener { showEventHistory() } })
         historyBody.addView(Button(this).apply { text="Esporta JSON sessione";setOnClickListener { exportSessionJson() } })
         historyBody.addView(Button(this).apply { text="Esporta ZIP sessione con foto…";setOnClickListener { confirmSessionZipExport() } })
+        historyBody.addView(Button(this).apply { text="Condividi ultimo export";setOnClickListener { shareLastExport() } })
         controls.addView(panel)
         mode.onItemSelectedListener=simpleSelection { selected ->
             val isMotion=selected==5
@@ -415,7 +425,17 @@ class MainActivity : ComponentActivity() {
         preferences.edit().putString("detectionProfile",DetectionProfile.entries[detectionProfileSpinner.selectedItemPosition.coerceIn(0,DetectionProfile.entries.lastIndex)].name)
             .putInt("detectionSensitivity",c.sensitivity).putInt("detectionMinimumArea",c.minimumAreaPercent).putInt("detectionSampleStep",c.sampleStep)
             .putInt("detectionConfirmationFrames",c.confirmationFrames).putInt("detectionLowerReference",c.lowerReferencePercent).putFloat("detectionHysteresis",c.lineHysteresis)
+            .putFloat("roiLeft",c.zone.left).putFloat("roiTop",c.zone.top).putFloat("roiRight",c.zone.right).putFloat("roiBottom",c.zone.bottom)
             .putInt("bufferMemoryMiB",memory.text.toString().toIntOrNull()?.coerceIn(8,128)?:64).putInt("bufferDurationMs",duration.selectedItem.toString().substringBefore(' ').toIntOrNull()?:1000).apply()
+    }
+    private fun savePersistentUiState() {
+        if(!::mode.isInitialized) return
+        saveOperatorConfig()
+        preferences.edit().putInt("mode",mode.selectedItemPosition).putInt("resolution",resolution.selectedItemPosition)
+            .putInt("fps",fps.selectedItemPosition).putInt("bufferType",bufferType.selectedItemPosition)
+            .putInt("visualization",visualizationSpinner.selectedItemPosition).putBoolean("detailedDiagnostics",detailedDiagnostics)
+            .putString("photoOffsets",photoOffsets.text.toString()).apply()
+        if(::detectionProfileSpinner.isInitialized) saveDetectionConfig()
     }
     private fun onDetectionSettingsChanged() {
         if(restoringOperatorConfig || applyingDetectionProfile) return
@@ -437,9 +457,20 @@ class MainActivity : ComponentActivity() {
     }
     private fun restoreOperatorConfig() {
         restoringOperatorConfig=true
+        mode.setSelection(preferences.getInt("mode",mode.selectedItemPosition).coerceIn(0,5))
+        resolution.setSelection(preferences.getInt("resolution",1).coerceIn(0,2))
+        fps.setSelection(preferences.getInt("fps",0).coerceIn(0,fps.adapter.count-1))
+        bufferType.setSelection(preferences.getInt("bufferType",bufferType.selectedItemPosition).coerceIn(0,bufferType.adapter.count-1))
+        visualizationSpinner.setSelection(preferences.getInt("visualization",0).coerceIn(0,visualizationSpinner.adapter.count-1))
+        diagnosticViewMode=DiagnosticVisualMode.entries[visualizationSpinner.selectedItemPosition]
+        motionOverlay.visualMode=diagnosticViewMode
+        detailedDiagnostics=preferences.getBoolean("detailedDiagnostics",false)
+        diagnosticsToggle.isChecked=detailedDiagnostics
+        panel.visibility=if(detailedDiagnostics) View.VISIBLE else View.GONE
         val base=MotionConfig()
         val profile=runCatching { DetectionProfile.valueOf(preferences.getString("detectionProfile",DetectionProfile.BASE.name)!!) }.getOrDefault(DetectionProfile.BASE)
-        detector.config=detector.config.copy(sensitivity=preferences.getInt("detectionSensitivity",base.sensitivity).coerceIn(1,100),minimumAreaPercent=preferences.getInt("detectionMinimumArea",base.minimumAreaPercent).coerceIn(1,50),sampleStep=preferences.getInt("detectionSampleStep",base.sampleStep).takeIf { it in listOf(4,8,12,16) }?:base.sampleStep,confirmationFrames=preferences.getInt("detectionConfirmationFrames",base.confirmationFrames).coerceIn(1,6),lowerReferencePercent=preferences.getInt("detectionLowerReference",base.lowerReferencePercent).coerceIn(55,98),lineHysteresis=preferences.getFloat("detectionHysteresis",base.lineHysteresis).coerceIn(.003f,.08f))
+        val savedZone=runCatching { NormalizedZone(preferences.getFloat("roiLeft",base.zone.left),preferences.getFloat("roiTop",base.zone.top),preferences.getFloat("roiRight",base.zone.right),preferences.getFloat("roiBottom",base.zone.bottom)) }.getOrDefault(base.zone)
+        detector.config=detector.config.copy(zone=savedZone,sensitivity=preferences.getInt("detectionSensitivity",base.sensitivity).coerceIn(1,100),minimumAreaPercent=preferences.getInt("detectionMinimumArea",base.minimumAreaPercent).coerceIn(1,50),sampleStep=preferences.getInt("detectionSampleStep",base.sampleStep).takeIf { it in listOf(4,8,12,16) }?:base.sampleStep,confirmationFrames=preferences.getInt("detectionConfirmationFrames",base.confirmationFrames).coerceIn(1,6),lowerReferencePercent=preferences.getInt("detectionLowerReference",base.lowerReferencePercent).coerceIn(55,98),lineHysteresis=preferences.getFloat("detectionHysteresis",base.lineHysteresis).coerceIn(.003f,.08f))
         sensitivityInput.setText(detector.config.sensitivity.toString());minimumAreaInput.setText(detector.config.minimumAreaPercent.toString());confirmationFramesInput.setText(detector.config.confirmationFrames.toString());lowerReferenceInput.setText(detector.config.lowerReferencePercent.toString());hysteresisInput.setText((detector.config.lineHysteresis*1000).toInt().toString())
         sampleStepSpinner.setSelection(listOf(4,8,12,16).indexOf(detector.config.sampleStep).coerceAtLeast(0));detectionProfileSpinner.setSelection(profile.ordinal)
         memory.setText(preferences.getInt("bufferMemoryMiB",64).coerceIn(8,128).toString());duration.setSelection(listOf(500,1000,2000).indexOf(preferences.getInt("bufferDurationMs",1000)).takeIf { it>=0 }?:1)
@@ -448,7 +479,8 @@ class MainActivity : ComponentActivity() {
         val defaults=when(cameraPositionMode) { CameraPositionMode.FRONTALE->FinishLine.FRONT;CameraPositionMode.OBLIQUA->FinishLine.OBLIQUE;CameraPositionMode.LATERALE->FinishLine.LATERAL }
         val line=runCatching { FinishLine(NormalizedPoint(preferences.getFloat("lineAx",defaults.a.x),preferences.getFloat("lineAy",defaults.a.y)),NormalizedPoint(preferences.getFloat("lineBx",defaults.b.x),preferences.getFloat("lineBy",defaults.b.y)),preferences.getInt("lineSide",defaults.validSide)) }.getOrDefault(defaults)
         detector.config=detector.config.copy(finishLine=line,crossingMode=crossingMode,direction=MotionDirection.BOTH)
-        photoProfile.setSelection(preferences.getInt("photoProfile",0).coerceIn(0,PhotoProfile.entries.lastIndex))
+        photoProfile.setSelection(preferences.getInt("photoProfile",0).coerceIn(0,PhotoProfile.entries.size))
+        if(photoProfile.selectedItemPosition==PhotoProfile.entries.size) photoOffsets.setText(preferences.getString("photoOffsets",photoOffsets.text.toString()))
         directionSpinner.setSelection(crossingMode.ordinal)
         cameraPositionQuick.text="POSIZIONE\n${cameraPositionMode.name}"
         savedGeometrySignature=preferences.getString("geometrySignature",null)
@@ -462,6 +494,7 @@ class MainActivity : ComponentActivity() {
         if (active) return
         if(mode.selectedItemPosition==5) { checkGeometryCompatibility();if(!lineConfirmed){Toast.makeText(this,"Conferma la linea per la geometria corrente",Toast.LENGTH_LONG).show();return} }
         activeSessionId=java.util.UUID.randomUUID().toString();sessionStartedUtcMs=System.currentTimeMillis()
+        acquisitionUnbound=false
         activePhotoOffsets=parsePhotoOffsets()
         activeStorageLimitMiB=storageLimit.text.toString().toLongOrNull()?.coerceIn(16,2048)?:512
         val size = when (resolution.selectedItemPosition) { 0 -> android.util.Size(640, 480); 2 -> android.util.Size(1920, 1080); else -> android.util.Size(1280, 720) }
@@ -655,6 +688,7 @@ class MainActivity : ComponentActivity() {
         captureFrameByTimestamp.clear(); captureTimestampOrder.clear(); deliveredSensorTimestamps.clear(); deliveredTimestampOrder.clear()
         frames.clear()
         sessionStart = SystemClock.elapsedRealtimeNanos(); frozenDurationNs = 0
+        frozenProcessed = 0; stopRequestedElapsedNs = 0
         synchronized(statsLock) { startProcessed = processed }
             active = true;directionSpinner.isEnabled=false
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -690,15 +724,17 @@ class MainActivity : ComponentActivity() {
         if (!active) { afterDrain(); return }
         if(mode.selectedItemPosition==5) autoDetecting=false
         active = false
+        stopRequestedElapsedNs = SystemClock.elapsedRealtimeNanos()
         directionSpinner.isEnabled=true
         stopping = true
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         val finishStop = {
-            val stoppedAt=SystemClock.elapsedRealtimeNanos()
             cameraProvider?.unbindAll()
+            acquisitionUnbound=true
             cameraExecutor.execute {
                 runOnUiThread {
-                    frozenDurationNs = stoppedAt - sessionStart
+                    frozenDurationNs = (stopRequestedElapsedNs - sessionStart).coerceAtLeast(0L)
+                    frozenProcessed = synchronized(statsLock) { (processed-startProcessed).coerceAtLeast(0L) }
                     synchronized(statsLock) { prevSensor = 0; prevCallback = 0 }
                     afterDrain()
                     stopping = false
@@ -932,7 +968,7 @@ class MainActivity : ComponentActivity() {
             val snapshot=synchronized(frames) { frames.snapshot() }
             val selection=PhotoCapturePolicy.choose(snapshot,request.requestedTimestampNs)
             val reason=when {
-                stopping && request.offsetMs>0 -> PhotoFailureReason.ACQUISITION_STOPPED
+                acquisitionUnbound && request.offsetMs>0 -> PhotoFailureReason.ACQUISITION_STOPPED
                 request.offsetMs>0 && (snapshot.isEmpty() || request.requestedTimestampNs > snapshot.last().sensorNs) -> PhotoFailureReason.TIMEOUT
                 else -> selection.reason ?: PhotoFailureReason.TIMEOUT
             }
@@ -1204,7 +1240,7 @@ class MainActivity : ComponentActivity() {
             }
             val ms=cachedMotionStats
             val elapsedNow=if(active) now-sessionStart else frozenDurationNs
-            val effectiveFps=if(elapsedNow>0) synchronized(statsLock) { (processed-startProcessed)*1e9/elapsedNow } else 0.0
+            val effectiveFps=if(elapsedNow>0) (if(active) synchronized(statsLock) { (processed-startProcessed).toDouble() } else frozenProcessed.toDouble())*1e9/elapsedNow else 0.0
             val sessionEvents=synchronized(eventLock) { events.filter { it.sessionId==activeSessionId } }
             val counts=Pair(sessionEvents.sumOf { e -> e.requests.count { it.offsetMs==0 && it.status==PhotoRequestStatus.SAVED } },sessionEvents.sumOf { it.photos.size })
             panel.text = "F: ${if(autoDetecting) "rilevamento attivo" else "fermo"} · sessione=$activeSessionId · eventi=${sessionEvents.size} candidati=${candidateEvents.get()} attraversamentiConfermati=${confirmedEvents.get()} gruppi=${ambiguousEvents.get()} daVerificare=${uncertainEvents.get()} scartati=${detector.discardedCrossings} · immagini ${imagesObtained.get()}/${imageRequests.get()} mancanti=${missingImages.get()} · profilo=${photoProfile.selectedItemPosition.let { if(it<PhotoProfile.entries.size) PhotoProfile.entries[it].name else "Personalizzato" }} · JPEG ${jpegTaskSlots.inFlight()}/30"
@@ -1223,7 +1259,8 @@ class MainActivity : ComponentActivity() {
             append("Stato: ${if (active) "acquisizione" else "ferma"} | Preview: $previewSize | ImageAnalysis: $actualSize | richiesta: ${resolution.selectedItem}\n")
             append("FPS richiesti: $requestedFps | impostazione: $appliedFps | osservato: $observedFps | range supportati: $fpsRanges | timestamp source: $timestampSource | offset richiesta in dominio sensore${if (sourceRealtime) " (clock confrontabile boottime)" else " (stimato dal callback; non confrontabile con UTC)"}\n")
             append("Sessione=$activeSessionId · avvioUTCms=$sessionStartedUtcMs\n")
-            append("FPS osservati (callback): ${formatFps(if (activeSec > 0) (snapshot.processed-startProcessed)/activeSec else 0.0)} | ricevuti=${snapshot.received} completati=${snapshot.completed} elaborati=${snapshot.processed} scarti=${snapshot.drops} pendenti=${snapshot.received-snapshot.completed} | durata=${formatMillis(elapsed)} | luminanza ROI=${if (lastLumaMean.isNaN()) "—" else "%.1f".format(lastLumaMean)}\n")
+            val sessionProcessed=if(active) (snapshot.processed-startProcessed).coerceAtLeast(0L) else frozenProcessed
+            append("FPS osservati (callback): ${formatFps(if (activeSec > 0) sessionProcessed/activeSec else 0.0)} | ricevuti=${snapshot.received} completati=${snapshot.completed} elaborati=$sessionProcessed scarti=${snapshot.drops} pendenti=${snapshot.received-snapshot.completed} | durata=${formatMillis(elapsed)} | luminanza ROI=${if (lastLumaMean.isNaN()) "—" else "%.1f".format(lastLumaMean)}\n")
             append("Sensore intervalli ms: ${s?.let { "media=${formatMillis(it.mean)} min=${formatMillis(it.min)} max=${formatMillis(it.max)} p50=${formatMillis(it.p50)} p95=${formatMillis(it.p95)} p99=${formatMillis(it.p99)}" } ?: "nessun dato"} | callback ms: ${c?.let { "media=${formatMillis(it.mean)} min=${formatMillis(it.min)} max=${formatMillis(it.max)} p50=${formatMillis(it.p50)} p95=${formatMillis(it.p95)} p99=${formatMillis(it.p99)}" } ?: "nessun dato"}\n")
             append("Ritardo sensore→analyzer: ${if (sourceRealtime) delay else "non calcolato: clock non confrontabili"}\n")
             val over50 = synchronized(statsLock) { sensorIntervals.count { it > 50_000_000 } }
@@ -1249,7 +1286,7 @@ class MainActivity : ComponentActivity() {
             val line=detector.config.finishLine
             append("Traguardo: posizione=$cameraPositionMode rotazione=${preview.display?.rotation} preview=${preview.width}x${preview.height} imageAnalysis=$actualSize cropRect=$lastObservedCrop ROI=${detector.config.zone} A=(${line.a.x},${line.a.y}) B=(${line.b.x},${line.b.y}) validSide=${line.validSide} direzione=$crossingMode confermata=$lineConfirmed\n")
             append("Rilevamento: profilo=${detectionProfileSpinner.selectedItem} sensibilità=${detector.config.sensitivity}/100 areaMin=${detector.config.minimumAreaPercent}% sampleStep=${detector.config.sampleStep}px cella=${detector.config.cellSize}px conferma=${detector.config.confirmationFrames} frame (≈${"%.1f".format(detector.config.confirmationFrames*1000.0/(fps.selectedItem.toString().filter { it.isDigit() }.toIntOrNull()?:30))} ms) riferimentoInferiore=${detector.config.lowerReferencePercent}% isteresi=${detector.config.lineHysteresis}\n")
-            append("Riferimento inferiore: stima percentuale della regione; fallback centroide. ROI-edge, frame-edge e crop-edge sono distinti; una zona generica di movimento non equivale a identità persona. attraversamentiValidi=${detector.validCrossings} inversi=${detector.reverseCrossings} fuoriSegmento=${detector.outsideSegmentCrossings} scartatiDirezione=${detector.discardedCrossings} ordiniIncerti=$orderUncertain\n")
+            append("Riferimento inferiore: stima percentuale della regione; fallback centroide. ROI-edge, frame-edge e crop-edge sono distinti; una zona generica di movimento non equivale a identità persona. attraversamentiValidi=${detector.validCrossings} inversi=${detector.reverseCrossings} fuoriSegmento=${detector.outsideSegmentCrossings} scartatiDirezione=${detector.discardedCrossings} evidenzaInsufficiente=${detector.insufficientEvidenceCrossings} ordiniIncerti=$orderUncertain\n")
             append("Timestamp ordine: crossing interpolato in ns con intervallo sorgente; conferma=${sessionEvents.lastOrNull()?.confirmationTimestampNs ?: 0L}; JPEG e scrittura non riordinano gli arrivi · sorgente=$timestampSource\n")
             val appInfo=packageManager.getPackageInfo(packageName,0)
             val versionCode=if(android.os.Build.VERSION.SDK_INT>=28) appInfo.longVersionCode else appInfo.versionCode.toLong()
@@ -1319,11 +1356,18 @@ class MainActivity : ComponentActivity() {
     }
     private fun buildSummaryText():String { render();return panel.text?.toString().orEmpty() }
     private fun exportSessionJson() {
-        runCatching {
-            val dir=File(getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS) ?: filesDir,"diagnostics").apply { mkdirs() }
-            val file=File(dir,"session-${activeSessionId}.json");file.writeText(sessionExportJson().toString(2),Charsets.UTF_8)
-            Toast.makeText(this,"JSON salvato in ${file.absolutePath}",Toast.LENGTH_LONG).show()
-        }.onFailure { Toast.makeText(this,"Esportazione JSON non riuscita: ${it.message}",Toast.LENGTH_LONG).show() }
+        val progress=exportProgress("Esportazione JSON")
+        eventIoExecutor.execute {
+            val result=runCatching {
+                val json=sessionExportJson().toString(2).toByteArray(Charsets.UTF_8)
+                createPublicDownload(exportName("json"),"application/json") { it.write(json) }
+            }
+            runOnUiThread {
+                progress.dismiss()
+                result.onSuccess { uri -> lastExportUri=uri;lastExportMime="application/json";Toast.makeText(this,"JSON in Download/GranVolpePlus",Toast.LENGTH_LONG).show() }
+                    .onFailure { Toast.makeText(this,"Esportazione JSON non riuscita: ${it.message}",Toast.LENGTH_LONG).show() }
+            }
+        }
     }
     private fun confirmSessionZipExport() {
         AlertDialog.Builder(this).setTitle("Esportare foto e metadati?")
@@ -1331,19 +1375,54 @@ class MainActivity : ComponentActivity() {
             .setNegativeButton("Annulla",null).setPositiveButton("Esporta ZIP") { _,_ -> exportSessionZip() }.show()
     }
     private fun exportSessionZip() {
-        runCatching {
-            val snapshot=synchronized(eventLock) { events.filter { it.sessionId==activeSessionId }.map { it.copy(photos=it.photos.toMutableList()) } }
-            val dir=File(getExternalFilesDir(android.os.Environment.DIRECTORY_DOCUMENTS) ?: filesDir,"diagnostics").apply { mkdirs() }
-            val file=File(dir,"session-${activeSessionId}.zip")
-            ZipOutputStream(FileOutputStream(file)).use { zip ->
-                zip.putNextEntry(ZipEntry("session.json"));zip.write(sessionExportJson().toString(2).toByteArray(Charsets.UTF_8));zip.closeEntry()
-                snapshot.flatMap { it.photos }.distinctBy { it.file.absolutePath }.filter { it.file.isFile }.forEach { photo ->
-                    zip.putNextEntry(ZipEntry("photos/${photo.file.name}"));photo.file.inputStream().use { it.copyTo(zip) };zip.closeEntry()
+        val progress=exportProgress("Creazione ZIP con foto")
+        eventIoExecutor.execute {
+            val result=runCatching {
+                val snapshot=synchronized(eventLock) { events.filter { it.sessionId==activeSessionId }.map { it.copy(photos=it.photos.toMutableList()) } }
+                createPublicDownload(exportName("zip"),"application/zip") { output ->
+                    ZipOutputStream(output).use { zip ->
+                        zip.putNextEntry(ZipEntry("session.json"));zip.write(sessionExportJson().toString(2).toByteArray(Charsets.UTF_8));zip.closeEntry()
+                        snapshot.flatMap { it.photos }.distinctBy { it.file.absolutePath }.filter { it.file.isFile }.forEach { photo ->
+                            zip.putNextEntry(ZipEntry("photos/${photo.file.name}"));photo.file.inputStream().use { it.copyTo(zip) };zip.closeEntry()
+                        }
+                    }
                 }
             }
-            Toast.makeText(this,"ZIP salvato in ${file.absolutePath}",Toast.LENGTH_LONG).show()
-        }.onFailure { Toast.makeText(this,"Esportazione ZIP non riuscita: ${it.message}",Toast.LENGTH_LONG).show() }
+            runOnUiThread {
+                progress.dismiss()
+                result.onSuccess { uri -> lastExportUri=uri;lastExportMime="application/zip";Toast.makeText(this,"ZIP in Download/GranVolpePlus",Toast.LENGTH_LONG).show() }
+                    .onFailure { Toast.makeText(this,"Esportazione ZIP non riuscita: ${it.message}",Toast.LENGTH_LONG).show() }
+            }
+        }
     }
-    override fun onPause() { super.onPause(); if (active) { autoDetecting=false; stopCapture(); status("Acquisizione interrotta dal lifecycle; durata congelata") } }
-    override fun onDestroy() { autoDetecting=false; cameraExecutor.shutdown(); jpegExecutor.shutdown(); photoScheduler.shutdown(); eventIoExecutor.shutdown(); super.onDestroy() }
+    private fun exportName(extension:String):String {
+        val stamp=java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.US).format(java.util.Date())
+        val info=packageManager.getPackageInfo(packageName,0)
+        return "GranVolpePlus_${stamp}_${info.versionName}.$extension"
+    }
+    private fun createPublicDownload(name:String,mime:String,write:(java.io.OutputStream)->Unit):Uri {
+        check(android.os.Build.VERSION.SDK_INT>=29) { "Export pubblico Download richiede Android 10 o successivo" }
+        val values=ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME,name);put(MediaStore.MediaColumns.MIME_TYPE,mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH,"${android.os.Environment.DIRECTORY_DOWNLOADS}/GranVolpePlus")
+            put(MediaStore.MediaColumns.IS_PENDING,1)
+        }
+        val uri=contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI,values) ?: error("Impossibile creare file in Download")
+        try {
+            contentResolver.openOutputStream(uri,"w")?.use(write) ?: error("Impossibile aprire il file esportato")
+            contentResolver.update(uri,ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING,0) },null,null)
+            return uri
+        } catch(error:Throwable) { contentResolver.delete(uri,null,null);throw error }
+    }
+    private fun exportProgress(label:String):AlertDialog = AlertDialog.Builder(this).setTitle(label)
+        .setView(ProgressBar(this).apply { isIndeterminate=true;setPadding(dp(24),dp(16),dp(24),dp(16)) })
+        .setCancelable(false).create().also { it.show() }
+    private fun shareLastExport() {
+        val uri=lastExportUri ?: run { Toast.makeText(this,"Esporta prima un JSON o uno ZIP",Toast.LENGTH_SHORT).show();return }
+        val mime=lastExportMime ?: "application/octet-stream"
+        val intent=Intent(Intent.ACTION_SEND).apply { type=mime;putExtra(Intent.EXTRA_STREAM,uri);clipData=android.content.ClipData.newUri(contentResolver,"GranVolpePlus diagnostics",uri);addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }
+        startActivity(Intent.createChooser(intent,"Condividi diagnostica"))
+    }
+    override fun onPause() { savePersistentUiState();super.onPause(); if (active) { autoDetecting=false; stopCapture(); status("Acquisizione interrotta dal lifecycle; durata congelata") } }
+    override fun onDestroy() { savePersistentUiState();autoDetecting=false; cameraExecutor.shutdown(); jpegExecutor.shutdown(); photoScheduler.shutdown(); eventIoExecutor.shutdown(); super.onDestroy() }
 }

@@ -108,6 +108,7 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
     @Volatile var totalReassociations: Long = 0; private set
     @Volatile var validCrossings:Long=0;private set
     @Volatile var reverseCrossings:Long=0;private set
+    @Volatile var insufficientEvidenceCrossings:Long=0;private set
     @Volatile var outsideSegmentCrossings:Long=0;private set
     @Volatile var discardedCrossings:Long=0;private set
     @Volatile var config: MotionConfig = initialConfig
@@ -131,11 +132,12 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
         var pendingDirection = MotionDirection.UNKNOWN; var intensity = 0.0; var area = 0.0
         var left=0f; var top=0f; var right=0f; var bottom=0f; var vx=0f; var vy=0f
         var stableSide=0; var stableX=0f;var stableY=0f;var stableTimestampNs=0L;var state=TrackState.NEW; var reassociated=false
+        var stableSideHits=0; var pendingBeyondHits=0
     }
     private data class RawZone(val l: Int, val t: Int, val r: Int, val b: Int, val lineA:NormalizedPoint,val lineB:NormalizedPoint)
     private data class Component(val x: Float, val y: Float, val l: Int, val t: Int, val r: Int, val b: Int, val strength: Double, val area: Double,val referenceKind:ReferencePointKind,val accepted:Boolean)
 
-    @Synchronized fun resetModel() { bgInitialized = false; calibrationStartNs = 0; totalTracksCreated=0;totalReassociations=0;validCrossings=0;reverseCrossings=0;outsideSegmentCrossings=0;discardedCrossings=0;tracks.forEach { it.active = false; it.hits = 0; it.misses = 0; it.crossed = false } }
+    @Synchronized fun resetModel() { bgInitialized = false; calibrationStartNs = 0; totalTracksCreated=0;totalReassociations=0;validCrossings=0;reverseCrossings=0;insufficientEvidenceCrossings=0;outsideSegmentCrossings=0;discardedCrossings=0;tracks.forEach { it.active = false; it.hits = 0; it.misses = 0; it.crossed = false } }
 
     @Synchronized fun processY(buffer: ByteBuffer, rowStride: Int, pixelStride: Int, imageWidth: Int, imageHeight: Int,
                                rotationDegrees: Int, viewWidth: Int, viewHeight: Int, timestampNs: Long,crop:NormalizedCrop=NormalizedCrop.FULL,includeMask:Boolean=false): MotionFrameResult {
@@ -216,7 +218,7 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
             if(trackIndex<0) for(i in tracks.indices) if(!tracks[i].active || tracks[i].misses>8) { trackIndex=i; break }
             if(trackIndex<0) { droppedRegions++; continue }
             val tr = tracks[trackIndex]
-            if (match == null) { totalTracksCreated++;tr.id = nextTrackId++; tr.active = true; tr.hits = 0; tr.crossed = false; tr.pendingEventNs = 0; tr.x = component.x; tr.y = component.y; tr.vx=0f;tr.vy=0f;tr.stableSide=0;tr.stableX=component.x;tr.stableY=component.y;tr.stableTimestampNs=timestampNs;tr.reassociated=false;tr.state=TrackState.NEW;tr.lastTimestampNs = timestampNs }
+            if (match == null) { totalTracksCreated++;tr.id = nextTrackId++; tr.active = true; tr.hits = 0; tr.crossed = false; tr.pendingEventNs = 0; tr.pendingBeyondHits=0;tr.stableSideHits=0; tr.x = component.x; tr.y = component.y; tr.vx=0f;tr.vy=0f;tr.stableSide=0;tr.stableX=component.x;tr.stableY=component.y;tr.stableTimestampNs=timestampNs;tr.reassociated=false;tr.state=TrackState.NEW;tr.lastTimestampNs = timestampNs }
             matched[trackIndex] = true
             tr.previousX = tr.x; tr.previousY = tr.y
             val priorTimestampNs = tr.lastTimestampNs
@@ -233,19 +235,22 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
             val currentSide=FinishLineGeometry.signedDistance(zoneLine(zone),currentPoint)
             val hysteresis=c.lineHysteresis
             val priorStableSide=tr.stableSide
+            val priorSideHits=tr.stableSideHits
             val priorStablePoint=NormalizedPoint(tr.stableX.coerceIn(0f,1f),tr.stableY.coerceIn(0f,1f))
             val priorStableTimestampNs=tr.stableTimestampNs
             val currentStableSide=if(abs(currentSide)>hysteresis) if(currentSide<0) -1 else 1 else 0
             if(currentStableSide!=0) {
-                if(priorStableSide==0 || currentStableSide==priorStableSide) {
+                if(priorStableSide==currentStableSide) {
+                    tr.stableSideHits++
                     tr.stableX=tr.x;tr.stableY=tr.y;tr.stableTimestampNs=timestampNs
                 } else {
+                    tr.stableSideHits=1
                     tr.stableX=tr.x;tr.stableY=tr.y;tr.stableTimestampNs=timestampNs
                 }
                 tr.stableSide=currentStableSide
             }
             tr.state=when { tr.misses>0->TrackState.LOST; abs(currentSide)<=hysteresis->TrackState.APPROACHING; tr.crossed->TrackState.EXITING; tr.hits<2->TrackState.NEW; else->TrackState.TRACKING }
-            if (wasTracked && tr.pendingEventNs == 0L && priorStableSide!=0 && currentStableSide!=0 && currentStableSide!=priorStableSide) {
+            if (wasTracked && tr.pendingEventNs == 0L && priorStableSide!=0 && priorSideHits>=2 && currentStableSide!=0 && currentStableSide!=priorStableSide) {
                 val crossing=FinishLineGeometry.intersection(zoneLine(zone),priorStablePoint,currentPoint)
                 if(crossing==null || crossing.segmentFraction !in 0f..1f) outsideSegmentCrossings++
                 else {
@@ -260,8 +265,9 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
                         tr.pendingCrossing=crossing.point;tr.pendingFromSide=priorStableSide;tr.pendingToSide=currentStableSide
                         tr.pendingDistanceBefore=FinishLineGeometry.signedDistance(zoneLine(zone),priorStablePoint)
                         tr.pendingDistanceAfter=FinishLineGeometry.signedDistance(zoneLine(zone),currentPoint)
+                        tr.pendingBeyondHits=0
                         if(validWay) validCrossings++ else reverseCrossings++
-                    } else if(validWay) validCrossings++ else reverseCrossings++
+                    } else { discardedCrossings++;if(validWay) validCrossings++ else reverseCrossings++ }
                 }
             }
             tr.lastTimestampNs = timestampNs
@@ -273,7 +279,11 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
             val cropLeft=(crop.left*imageWidth).toInt();val cropTop=(crop.top*imageHeight).toInt();val cropRight=(crop.right*imageWidth).toInt();val cropBottom=(crop.bottom*imageHeight).toInt()
             val cropEdge=(cropLeft>0 && component.l<=cropLeft+c.sampleStep)||(cropTop>0 && component.t<=cropTop+c.sampleStep)||(cropRight<imageWidth && component.r>=cropRight-c.sampleStep)||(cropBottom<imageHeight && component.b>=cropBottom-c.sampleStep)
             outputRegions.add(MotionRegion(tr.id, displayBounds[0], displayBounds[1], displayBounds[2], displayBounds[3], component.strength, component.area * 100.0 / (spanW.toDouble() * spanH),tr.state,displayReference.first,displayReference.second,component.referenceKind,roiEdge,frameEdge,cropEdge))
-            if (tr.hits >= c.confirmationFrames && tr.pendingEventNs != 0L) {
+            if(tr.pendingEventNs!=0L && currentStableSide!=0 && currentStableSide!=tr.pendingToSide) {
+                insufficientEvidenceCrossings++;tr.pendingEventNs=0L;tr.pendingBeyondHits=0
+            }
+            if (tr.pendingEventNs != 0L && currentStableSide == tr.pendingToSide) tr.pendingBeyondHits++
+            if (tr.pendingBeyondHits >= c.confirmationFrames && tr.pendingEventNs != 0L) {
                 val wanted = c.direction == MotionDirection.BOTH || c.direction == tr.pendingDirection
                 if (wanted) {
                     val baseClassification = MotionClassifier.classify(components.size, tr.hits,
@@ -295,7 +305,7 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
         }
         for (i in tracks.indices) if (tracks[i].active && !matched[i]) {
             tracks[i].misses++
-            if (tracks[i].misses > 12) { tracks[i].active = false; tracks[i].hits = 0; tracks[i].state=TrackState.LOST }
+            if (tracks[i].misses > 12) { if(tracks[i].pendingEventNs!=0L) insufficientEvidenceCrossings++;tracks[i].pendingEventNs=0L;tracks[i].pendingBeyondHits=0;tracks[i].active = false; tracks[i].hits = 0; tracks[i].state=TrackState.LOST }
         }
         val readiness = when { events.isNotEmpty() -> MotionReadiness.CONFIRMED; candidate -> MotionReadiness.CANDIDATE; else -> MotionReadiness.READY }
         val mask=if(includeMask) {
