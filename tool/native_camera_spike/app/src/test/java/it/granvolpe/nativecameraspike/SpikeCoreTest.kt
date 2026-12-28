@@ -4,6 +4,55 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SpikeCoreTest {
+    @Test fun stopDrainIsFiniteForEmptyNegativeAndLongPhotoOffsets() {
+        assertEquals(100L,StopDrainPolicy.normalDrainMillis(0))
+        assertEquals(100L,StopDrainPolicy.normalDrainMillis(-300))
+        assertEquals(400L,StopDrainPolicy.normalDrainMillis(300))
+        assertEquals(StopDrainPolicy.MAX_NORMAL_DRAIN_MS,StopDrainPolicy.normalDrainMillis(Int.MAX_VALUE))
+        assertEquals(3_000L,StopDrainPolicy.WATCHDOG_MS)
+    }
+    @Test fun frontGeometryPresetMatchesCanonicalGuideAndLeavesRoomOnBothSides() {
+        val roi=FinishGeometryPresets.FRONT_ZONE
+        val line=FinishGeometryPresets.FRONT_LINE
+        assertEquals(.05f,roi.left,0f);assertEquals(.05f,roi.top,0f)
+        assertEquals(.95f,roi.right,0f);assertEquals(.95f,roi.bottom,0f)
+        assertEquals(.15f,line.a.x,0f);assertEquals(.67f,line.a.y,0f)
+        assertEquals(.85f,line.b.x,0f);assertEquals(.67f,line.b.y,0f)
+        assertEquals(1,line.validSide)
+        assertNull(FinishLineValidator.error(roi,line))
+    }
+    @Test fun lifecycleMachineStopsCleanlyWithoutEvents() {
+        val machine=SessionLifecycleMachine();machine.ready();val token=machine.begin()
+        assertTrue(machine.requestStop(token));assertTrue(machine.finishStop(token))
+        assertEquals(SessionLifecycleState.COMPLETED,machine.state())
+        assertFalse(machine.callbackMayCommit(token))
+    }
+    @Test fun lifecycleMachineAcceptsImmediateStopAndRejectsRepeatedStop() {
+        val machine=SessionLifecycleMachine();machine.ready();val token=machine.begin()
+        assertTrue(machine.requestStop(token));assertFalse(machine.requestStop(token))
+        assertTrue(machine.finishStop(token));assertFalse(machine.finishStop(token))
+    }
+    @Test fun lifecycleMachineAllowsPendingPhotoWorkUntilStopCompletesThenFreezesIt() {
+        val machine=SessionLifecycleMachine();machine.ready();val token=machine.begin()
+        assertTrue(machine.requestStop(token))
+        assertTrue(machine.callbackMayCommit(token)) // The bounded drain can finish pending JPEG work.
+        assertTrue(machine.finishStop(token)) // Normal drain or watchdog freezes the generation.
+        assertFalse(machine.callbackMayCommit(token))
+    }
+    @Test fun lifecycleMachineRejectsLateCallbacksAcrossConsecutiveSessions() {
+        val machine=SessionLifecycleMachine();machine.ready();val first=machine.begin()
+        assertTrue(machine.requestStop(first));assertTrue(machine.finishStop(first))
+        val second=machine.begin()
+        assertNotEquals(first,second);assertFalse(machine.callbackMayCommit(first));assertTrue(machine.callbackMayCommit(second))
+    }
+    @Test fun lifecycleWatchdogDeadlineIsFiniteAndFinalizationIsIdempotent() {
+        val machine=SessionLifecycleMachine();machine.ready();val token=machine.begin()
+        assertEquals(3_000L,StopDrainPolicy.WATCHDOG_MS)
+        assertTrue(machine.requestStop(token))
+        assertTrue(machine.finishStop(token)) // Represents watchdog completion after the bounded deadline.
+        assertFalse(machine.finishStop(token))
+        assertFalse(machine.callbackMayCommit(token))
+    }
     @Test fun exactFixedFpsWinsOverContainingRanges() {
         val ranges = listOf(FpsRange(5, 30), FpsRange(15, 30), FpsRange(30, 30))
         assertEquals(FpsRange(30, 30), FpsRangeSelector.choose(30, ranges))

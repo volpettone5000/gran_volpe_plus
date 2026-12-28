@@ -174,3 +174,59 @@ The profile sets 4 px sampling, 24 px cells, sensitivity 60, minimum area 1%, th
 Initial physical goals at 720p/30 FPS: central photos >=99%, total photos >=95%, no prolonged stall during active acquisition, sensor interval P95 near 33.33 ms and no empty-scene false arrival. These goals are not verified by unit tests. Use a rigid mount, test the valid and reverse directions separately, run the empty-room interval first and record whether each gap occurred during active capture, stop drain or lifecycle pause. Preserve the session report and inspect original photos alongside the live arrow and diagnostic overlay.
 
 Exports in 1.7 use Android MediaStore on Android 10 and newer. JSON and ZIP are written to Download/GranVolpePlus without broad storage permission; a progress indicator and completion/error result are shown. The last exported file can be sent through the Android share sheet. Public export on Android 9 and older is not implemented in this spike.
+
+## 1.8-spike (code 9) — CameraX audit and diagnostics
+
+This version adds a canonical normalized coordinate space for the upright PreviewView content, explicit 0/90/180/270-degree and crop handling, and JVM round-trip checks across aspect ratios. CameraX Preview and ImageAnalysis now receive the current display target rotation. Finish-line mode refuses to arm when A-B is outside the ROI or when the ROI does not contain observable area on both sides. Session controls and overlay touch input are frozen while capture is active; screen orientation is locked for the active capture and restored after stop or a bind failure.
+
+Stopping now drains the CameraX executor and prioritized JPEG queue before freezing counters and event records. JSON and ZIP exports use the frozen session snapshot, include per-photo frame diagnostics and geometry samples, and no longer call UI rendering from the export executor. Future photo requests include the configured timing tolerance and callback slack in their wakeup deadline. Photo history provides Original, Geometry, Tracks, and Complete overlays and adds the associated crossing marker to each photo diagnostic view.
+
+The pure Kotlin `DetectionEngine` seam exposes timestamped, frame-identified observations. `ClassicMotionDetector` is the current implementation and maps its regions to `MOTION_REGION` with no confidence score. `DetectionReplay` runs synthetic Y-plane frames through the same seam. This is preparation for a replaceable inference backend; this version adds no AI model, runtime, network call, or app dependency.
+
+JVM coverage includes geometry round trips, finish-line validation, source timestamp/frame identity, replay, immutable snapshot lists, persistent observation replay, and photo timing slack. The analyzer now maps each ImageProxy to the PreviewView through CameraX `OutputTransform` and `CoordinateTransform`, using the shared ViewPort and per-frame crop/rotation metadata. A synthetic Android instrumentation test checks direct and inverse mapping without opening a camera; it must compile on this host and run on an Android device. The Redmi comparison remains necessary to verify physical preview-to-sensor alignment, long-run FPS, false detections, photo coverage, and lifecycle behavior.
+
+### Redmi verification protocol for 1.8-spike
+
+Run these checks on the Redmi and attach the JSON/ZIP report to the trial record (keep the original photos unchanged):
+
+- **A — Performance:** 1280x720, 30 FPS fixed, 120 seconds, static scene, minimum-performance mode on, no intentional movement. Record effective FPS, sensor P50/P95/P99/max, callback gaps/minute, and dropped frames.
+- **B — Geometry:** compare the green ROI and cyan A-B line with a physical floor reference; check both endpoints, the green valid-direction arrow, and ROI placement on the original JPEGs. Verify that the detector frame geometry and exported samples agree.
+- **C — Crossings:** one person, five valid passes and five reverse passes, with a pause between passes. Export a ZIP, inspect each original beside its dynamic overlay, and count confirmed, uncertain, missing-center and accessory photos.
+- **D — Lifecycle:** stop, wait 30 seconds, copy the summary again and confirm it is unchanged; rotate while idle; close and reopen and check persisted settings. Repeat capture after reopening.
+
+Targets to measure, not claims for this build: effective FPS near 30, sensor P95 near 33.33 ms, center photos >=99%, total photos >=95%, coherent final statistics, and retained settings. This branch has no Android instrumentation run and no physical Redmi result. The application-side geometry round-trip tests cannot substitute for preview-to-sensor transform verification on the device.
+
+### 010.4.9 integration seam
+
+Replace or complement `ClassicMotionDetector` behind `DetectionEngine`. Input `LumaFrame` carries source timestamp, frame ID, strides, dimensions and canonical geometry. Output `DetectionObservation` carries generic bounds, kind (`MOTION_REGION` or `PERSON`), optional confidence, reference point, source/interpolated/predicted provenance, track ID and state. Keep inference asynchronous and lower rate than CameraX; never await inference from the analyzer. The current implementation is classical motion only and reports no person confidence or keypoints.
+
+The proposed boundary for the future GranVolpePlus Flutter plugin is documented in `FLUTTER_INTEGRATION.md`. `NativeCameraContracts.kt` is a versioned, UI-independent API draft only; the Android service and Flutter bridge are not implemented, and the Flutter application/database remain unchanged.
+
+DiagnosticReplay persists versioned detector observations, geometry, tracks, crossing evidence, and source timestamps in a bounded binary file. It deliberately does not persist raw YUV/RGB frames or JPEGs, so it replays detector evidence and supports audit comparisons but cannot re-run motion detection against original pixels. Raw frame recording remains an open, separately budgeted performance and privacy task.
+
+## 1.9-spike (code 10) — schermate operative e arresto con scadenza
+
+L'interfaccia Android espone le viste **CONFIGURAZIONE**, **TRAGUARDO**, **RILEVAMENTO** e **RISULTATI** tramite navigazione dedicata. La configurazione usa uno scorrimento completo senza preview fissa; il traguardo e il rilevamento espandono la preview. Il preset **APPLICA CONFIGURAZIONE COLLAUDO** imposta F, 1280x720, 30 FPS richiesti, buffer colore da 1000 ms/64 MiB, FRONTALE, RAPIDO, COLLAUDO_FRONTALE e report attivo. La geometria personalizzata valida viene conservata. Le dimensioni effettive di analisi e preview continuano a mostrare i fallback CameraX.
+
+STOP chiude l'ammissione di eventi e avvia il drain delle richieste fotografiche future. Il drain ordinario è limitato a 2.5 s; un watchdog sul main lo chiude comunque entro 3 s, marca come mancanti le richieste ancora WAITING/LEASED, congela uno snapshot immutabile e riabilita i controlli. Durante STOP il pulsante diventa **CHIUSURA FORZATA**. Lo snapshot evita che completamenti JPEG tardivi cambino l'export già congelato. La chiusura forzata non termina il processo e non ricicla direttamente i frame protetti da lease.
+
+Verifica locale su questo host: `testDebugUnitTest`, `assembleAndroidTest` e `assembleRelease` completati con Gradle 9.5/JDK 17 e SDK 36. La compilazione instrumented è riuscita; i test instrumented non sono stati eseguiti perché ADB/emulatore non risultano disponibili. Non è stato installato né comandato il Redmi. La verifica visuale su device resta da fare.
+
+Aggiornamento geometria 1.9: il preset frontale iniziale è ROI 0.05–0.95, A=(0.15,0.67), B=(0.85,0.67), verso valido verso il basso. Il preset di collaudo mantiene la geometria già valida dell'operatore. La suite contiene 66 test JVM; gli instrumented test sono compilati ma non eseguiti: ADB non riesce ad avviare il daemon e non è configurato alcun AVD.
+
+## 1.9.1-spike (code 11) — schermata operativa stabile
+
+L'apertura porta direttamente alla schermata operativa con una sola `PreviewView`, overlay geometrico e comandi **AVVIA**, **STOP**, **INVERTI**, **RISULTATI** e impostazioni. Configurazione e risultati si aprono come viste secondarie; il cambio tra pronto, modifica linea, avvio, arresto e rilevamento mantiene lo stesso contenitore preview. A/B e il segmento si trascinano direttamente sulla preview; al rilascio la validazione abilita o blocca AVVIA con una motivazione. La ROI frontale automatica resta al 90% del frame canonico e il suo bordo non compare nella vista normale.
+
+La migrazione delle preferenze porta le vecchie installazioni alla modalità F, 1280x720, 30 FPS richiesti, buffer colore, 1000 ms/64 MiB e profilo frontale collaudo; la geometria salvata resta disponibile. Un cambio rilevato di campo visivo mostra la correzione direttamente sulla preview. La diagnostica registra stato CameraX, lifecycle Activity, misure e trasformazione/crop prima e dopo l'avvio. Se lo stream non si avvia, effettua un solo tentativo controllato e poi espone **RIPROVA FOTOCAMERA**.
+
+I test JVM includono ora transizioni STOP idempotenti, callback dopo freeze, sessioni consecutive, scadenza watchdog e preset geometrico. La verifica Redmi/AVD rimane necessaria per controllare rendering, assenza di preview nera, crop fisico e accessibilità su schermi reali.
+
+
+## 1.9.2-spike (code 12) ? coordinate-domain correction
+
+The 1.9.1 exports showed a repeatable preview-space ceiling at y=0.699366. `ImageProxyTransformFactory` had rotation enabled while the detector sampled the native, unrotated ImageProxy Y plane. The exported normalized matrix mixed oriented transform output with native ImageProxy width/height; inverse projection of the native bottom edge consequently landed at preview y=0.69936597. The factory now keeps rotation disabled and still applies the frame crop and shared ViewPort mapping. Region boxes transform all four native corners before rebuilding their preview bounds.
+
+New JVM regression checks pin the former field-matrix ceiling, the native-buffer rotation policy, the independent 720?1280-to-720?1078 `FILL_CENTER` reference, and synthetic crossings at 20%, 40%, 50%, 65%, 70%, 75%, 80%, 85%, and 87% in both directions. Per-photo JSON now has a structured `geometry` object with matrix domains, direct/inverse mappings, dimensions, crop, preview and ROI corners, A/B projections, reachable preview bounds, and grid round-trip error. See [COORDINATE_CONTRACT.md](COORDINATE_CONTRACT.md) for the canonical detector/AI coordinate contract. CameraX 1.6.2 is the version declared by this module.
+
+Release signing is explicitly bound to `%USERPROFILE%\.android\debug.keystore`, the existing 1.9.1 signer; the key remains outside Git. The packaged APK signer SHA-256 was compared with the previous published APK before replacement.

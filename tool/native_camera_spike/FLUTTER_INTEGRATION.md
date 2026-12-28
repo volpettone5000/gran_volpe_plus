@@ -1,0 +1,125 @@
+﻿# GranVolpePlus native camera integration
+
+Status: architecture and contracts only. The Flutter application, database, and spike lifecycle have not been connected or changed by this document. `NativeCameraContracts.kt` is a dependency-free contract draft; no Flutter bridge or production service implementation exists yet.
+
+## Existing repository architecture (read-only review)
+
+The race feature is divided into domain, application, data, and presentation layers. `Race`, `RaceParticipation`, and `RacePassage` are the race-side models. `RacePassageSource` already distinguishes `manual`, `remote`, and `camera`. A persisted passage contains an effective UTC `DateTime`, participant attribution, passage number, and correction/cancellation history. `RaceTimingController.recordPassage` currently accepts a bib, checks that the race is running through the repository, and supplies `DateTime.now().toUtc()`. `RaceTimingCalculator` calculates laps and elapsed race time from `race.startedAt` and each passage's effective recorded time.
+
+The capture feature has `CaptureSource`, `CaptureFrame`, `CapturedPhoto`, `CaptureCoordinator`, and capture outbox contracts. The current Flutter local camera source wraps the Flutter `camera` plugin and owns preview and photo capture; its plugin backend currently exposes an empty analysis-frame stream. The capture connection feature already models paired external sources and local HTTPS transfer through source IDs, authenticated session bindings, and outbox/inbox stores. These are useful seams for later work, but are separate from the CameraX spike and were not modified.
+
+The current native spike still has a broad `MainActivity`: it binds CameraX Preview and ImageAnalysis, owns the frame ring and JPEG queues, calls the detector, records motion events, draws diagnostic UI, and exports files. Mode F now obtains the PreviewView `OutputTransform` and maps each `ImageProxy` with CameraX `CoordinateTransform` through the shared ViewPort; a synthetic Android instrumentation test compiles, while physical Redmi alignment still needs confirmation. `MotionCore.kt` is ordinary Kotlin and now has a `DetectionEngine` interface, `ClassicMotionDetector`, generic observations, canonical geometry, and synthetic replay. Those core types are not yet extracted into a library. `NativeCameraContracts.kt` defines the proposed platform-neutral service boundary, but `MainActivity` does not yet implement or consume it.
+
+## Proposed component boundary
+
+```text
+Flutter race UI / RaceTimingController
+  - race lifecycle, athlete and bib attribution, lap and finish rules
+  - consumes structured events and photo references
+             │ local plugin API: commands + event stream
+             ▼
+Flutter plugin facade (future, not implemented)
+  - Dart API and versioned serialization only; never transports frame pixels
+             │ Pigeon-generated API or MethodChannel + EventChannel
+             ▼
+NativeCameraService (contract in this spike)
+  ├─ CameraX acquisition adapter: Preview, ImageAnalysis, lifecycle
+  ├─ bounded frame/photo buffer and frame ownership
+  ├─ geometry mapper and finish-line validator
+  ├─ DetectionEngine (ClassicMotionDetector initially)
+  ├─ tracker and crossing event production
+  ├─ asynchronous photo requests and JPEG storage
+  └─ immutable session statistics, event and diagnostic snapshots
+```
+
+The service owns camera-clock and frame-buffer details. The Flutter-facing layer receives a crossing before its JPEGs finish. `PhotoAvailable(eventId, photo)` later attaches each photo to the same event. Native motion detection reports physical observations only. It must not choose an athlete, bib, lap, ranking, official validity, cancellation, or corrected time. Those operations remain in GranVolpePlus's race feature after any required user attribution.
+
+### Reusable versus spike-only code
+
+| Component | Destination |
+| --- | --- |
+| Luma motion detector, `DetectionEngine`, observations, replay | Reusable Kotlin core; extract after contract and behavior stabilize |
+| Canonical geometry, finish-line validation, crossing data | Reusable Kotlin core; no `View`, `Activity`, Flutter, or database dependency |
+| Frame ring, lease, JPEG queue and capture policy | Reusable Android camera library; hide Android image types behind owned frame/photo values |
+| CameraX binding, sensor clock mapping, session lifecycle | Android plugin implementation, reusable outside the spike UI |
+| Native event and statistics DTOs | Versioned plugin contract; `NativeCameraContracts.kt` is the current draft |
+| `MainActivity`, spike controls, debug panels, history dialog and test-export buttons | Temporary spike consumer; progressively reduce to a sample/debug shell |
+| Race identity, bib/lap/finish decisions, SQLite repositories and sport corrections | Flutter app only; never move into the camera engine |
+
+Do not extract the current `MainActivity` wholesale. First extract stable pure Kotlin pieces, then introduce an adapter that makes the spike UI a consumer. Keep the existing spike build runnable at each step. An Android library module can be created once the dependency boundary is tested; the application module can depend on that library while the future Flutter plugin also depends on it. Do not make the core depend on Flutter embedding classes.
+
+## Native service API and asynchronous events
+
+The contract currently names these operations: `initializeCamera`, `configureCamera`, `configureFinishLine`, `startPreview`, `startDetection`, `stopDetection`, `getSessionStatistics`, `getDetectedEvents`, `getEventPhotos`, `getClockCorrelation`, and `dispose`. Commands complete asynchronously with a typed result. A listener receives:
+
+- camera state transitions;
+- `CrossingDetected` as soon as the crossing is accepted, with zero or more photos;
+- `PhotoAvailable` as each associated photo completes;
+- `EventNeedsReview` for ambiguous evidence;
+- recoverable or terminal errors;
+- periodic statistics snapshots.
+
+The event stream is a notification path, not the only record. `getDetectedEvents` and `getEventPhotos` provide snapshots so a Flutter consumer can recover after a screen or stream subscription is recreated. Commands must be serialized in the native service. Stop rejects new crossings, finishes bounded photo work, freezes one immutable session snapshot, then returns that snapshot. `dispose` releases CameraX, listeners, executors, leases, and surface resources even after an error.
+
+The proposed Flutter plugin can use Pigeon for typed command/event DTOs, or MethodChannel commands with an EventChannel stream. Keep serialization versioned and opaque identifiers stable. Use a platform interface so a fake implementation can test Flutter consumers. No bridge is implemented in this mission.
+
+## Crossing event schema
+
+`CrossingEventV1` in `NativeCameraContracts.kt` carries:
+
+- schema version, event ID, session ID, and engine version;
+- original sensor timestamp and explicit timestamp domain;
+- optional monotonic correlation and uncertainty;
+- direction and normalized crossing point;
+- track IDs, classification, optional confidence, and uncertainty reason;
+- photo references, initially empty and appendable through later `PhotoAvailable` events.
+
+The event ID must be unique within and across sessions (recommended: session ID plus a native monotonic sequence). A photo reference uses the event ID, frame ID, source sensor timestamp, requested offset, MIME type, and opaque local reference. Do not send an absolute private filesystem path as a cross-platform contract. Keep raw motion evidence and future person confidence distinct; a classic motion region is not a recognized person.
+
+Flutter should treat this event as a candidate physical crossing. After operator attribution, the race layer may call its existing passage repository with `RacePassageSource.camera` and a UTC time derived by the clock-correlation policy below. The native event ID should be retained as an idempotency/source reference in a future schema migration, not smuggled into bib or passage-number fields. That database change is out of scope here.
+
+## Timestamp domains and race START correlation
+
+CameraX `ImageInfo.timestamp` is in the camera sensor timestamp domain. Android may report `SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME`, which is comparable to `SystemClock.elapsedRealtimeNanos`, or `UNKNOWN`, which is not guaranteed to share that clock. Neither value is UTC and neither should be sent as Dart `DateTime` without conversion. The spike records whether the sensor source is REALTIME or UNKNOWN; its current `sensorToElapsedOffsetNs` is diagnostic state, not yet a tested event-to-UTC conversion.
+
+For a future bridge:
+
+1. Retain the raw sensor nanoseconds and domain on every event.
+2. For REALTIME sensors, correlate sensor time to Android elapsed-realtime time. Estimate and report uncertainty from offset variation and the crossing's source-frame bracket. For UNKNOWN sensors, do not claim exact monotonic correlation; use callback-arrival bounds and report larger uncertainty.
+3. During plugin initialization, take repeated bridge clock samples that pair Android elapsed realtime with a Dart monotonic sample and UTC wall-clock sample. Prefer the lowest-round-trip samples and retain half-round-trip plus sensor-correlation uncertainty. Re-sample during a long race and detect wall-clock changes.
+4. Record race START in the existing race time domain (currently UTC `DateTime`), plus the Dart monotonic anchor used at START. Convert a crossing to UTC through the sampled monotonic mapping only when the domain chain is valid. Preserve the raw native timestamp and uncertainty beside it.
+5. If uncertainty exceeds the configured operator threshold, surface a review event instead of presenting a false-precision official time.
+
+Never subtract Android sensor nanoseconds directly from `Race.startedAt` or Dart wall time. Flutter remains responsible for passage attribution, final sport rules, and any correction history. A PC-connected camera will need an explicit clock-sync protocol with measured round-trip uncertainty; this document does not add network communication.
+
+## Lifecycle and preview surface
+
+The Android implementation should have explicit uninitialized, ready, previewing, detecting, stopping, error, and disposed states. Camera permission and activity attachment belong to the plugin adapter. View recreation may replace a preview surface without silently resetting saved capture configuration. Detection stop and Android lifecycle pause must be distinguishable in the stop reason and event record. Releasing a Flutter texture or PlatformView must not drop pending owned photos or mutate a frozen session.
+
+Keep all image acquisition, Y-plane processing, tracking, crossing calculation, buffer ownership and JPEG work native. Dart receives only low-rate structured events, statistics, and photo references. A future plugin may expose preview through a `Texture` or `PlatformView`; compare frame pacing, resize behavior, rotation, accessibility, and Android lifecycle on target devices before choosing. Do not copy YUV/RGB frames through a channel.
+
+## Future plugin packaging and dependencies
+
+The spike currently builds an Android application, not an Android library. Its Android dependencies are CameraX 1.6.2 (`camera-camera2`, `camera-lifecycle`, `camera-view`), AndroidX Core KTX 1.17.0, and Activity KTX 1.11.0. The proposed native service contract itself has no Flutter, database, or AI dependency.
+
+After the core boundary stabilizes, create a local Flutter plugin package (for example `packages/granvolpe_native_camera`) with a small Dart facade/platform interface and an Android implementation module. Move reusable Kotlin source into a library consumed by both the plugin and spike. Pin compatible CameraX versions in one place. Keep `sqflite`, race repositories, athletes, and capture outbox policy in the app. The plugin may return a `content://` URI or an opaque photo handle; Flutter's capture archive can copy/import the completed photo into its own durable store.
+
+## Incremental migration
+
+1. **Contract gate:** keep `NativeCameraContracts.kt` pure Kotlin; add contract versioning, serialization tests, and event-before-photo tests.
+2. **Core extraction:** move geometry, motion detector, tracking/crossing policies, frame DTOs, and replay into a Kotlin library without changing detector behavior. Keep the app as a compiling consumer.
+3. **Camera adapter:** extract CameraX use cases, frame leases, photo scheduler, and session drain behind `NativeCameraService`. Add fake service tests and Android lifecycle tests.
+4. **Spike adapter:** make `MainActivity` issue service commands and render service events/statistics. Keep diagnostics and trial export in the spike consumer.
+5. **Local Flutter plugin:** add the plugin package and generated bridge; verify event replay/snapshot recovery, photo import, clock correlation, permission and surface lifecycle.
+6. **Race integration:** add an application adapter that presents crossings for attribution and then uses existing race repositories. Keep manual timing working when no camera service is present.
+7. **External and multi-device paths:** adapt the current remote capture abstractions to consume photo references and device IDs. Design a separate authenticated clock-sync/transport protocol only when needed; never couple the detector to a socket or PC.
+
+## Scenarios and remaining risks
+
+- **A, integrated Android phone:** plugin available; the race app can operate the native camera service.
+- **B, no camera/manual timing:** existing manual `RaceTimingController` remains authoritative and does not depend on the plugin.
+- **C, phone as external camera to PC:** existing capture connection has pairing, source IDs, heartbeat, and local HTTPS transfer concepts. Crossing timestamp sync and native-camera event transport still need explicit design; no network changes are made here.
+- **D, multiple camera devices:** include device/source IDs in session and photo references, namespace event IDs, and preserve per-device clock uncertainty. Multi-camera association is future work.
+
+Open items: the contracts are not yet implemented by an Android service; the spike remains monolithic; no Flutter bridge or tests exist; persistent diagnostic observation replay is implemented with bounded versioned storage but excludes raw pixels; session restoration remains open; Android permission and texture lifecycle need instrumentation tests; physical CameraX transform alignment and sensor-clock correlation need device validation; event uncertainty needs a documented calibrated estimate; Flutter passage persistence needs an explicit idempotent native-event reference design; and remote/multi-device synchronization remains unimplemented. These limits are intentional boundaries for the next migration steps, not claims that the main app has been integrated.
+

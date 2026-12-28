@@ -1,4 +1,4 @@
-package it.granvolpe.nativecameraspike
+﻿package it.granvolpe.nativecameraspike
 
 import android.app.AlertDialog
 import android.Manifest
@@ -10,6 +10,7 @@ import android.content.Intent
 import android.net.Uri
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.Matrix
@@ -38,6 +39,8 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
+import androidx.camera.view.transform.ImageProxyTransformFactory
+import androidx.camera.view.transform.OutputTransform
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -57,8 +60,11 @@ import java.util.concurrent.ConcurrentLinkedQueue
 import kotlin.math.abs
 
 class MainActivity : ComponentActivity() {
+    private enum class AppScreen { CONFIGURATION, DETECTION, RESULTS }
+    @Volatile private var currentScreen=AppScreen.CONFIGURATION
     private lateinit var preview: PreviewView
     private lateinit var previewFrame: FrameLayout
+    private lateinit var appRoot: LinearLayout
     private lateinit var motionOverlay: MotionOverlayView
     private lateinit var panel: TextView
     private lateinit var operatorStatus: TextView
@@ -75,11 +81,21 @@ class MainActivity : ComponentActivity() {
     private lateinit var memory: EditText
     private lateinit var roi: EditText
     private lateinit var motionControls: LinearLayout
+    private lateinit var quickMotion: LinearLayout
+    private lateinit var viewModeRow: LinearLayout
+    private lateinit var settingsContainer: LinearLayout
+    private lateinit var settingsScroll: ScrollView
+    private lateinit var finishGeometryBody: LinearLayout
+    private lateinit var resultActions: LinearLayout
+    private lateinit var operationButtons: LinearLayout
+    private lateinit var captureButtons: LinearLayout
+    private lateinit var retryCameraButton: Button
     private lateinit var photoOffsets: EditText
     private lateinit var photoProfile: Spinner
     private lateinit var storageLimit: EditText
     private lateinit var hardwarePanel: TextView
     private lateinit var diagnosticsToggle: CheckBox
+    private lateinit var minPerformanceToggle:CheckBox
     private lateinit var configureFinishLineButton: Button
     private lateinit var confirmFinishLineButton: Button
     private lateinit var directionSpinner: Spinner
@@ -120,19 +136,39 @@ class MainActivity : ComponentActivity() {
     private val protectedFrameRefs = HashMap<Long, Pair<Int, Int>>()
     private val protectedFrameBytes = AtomicLong()
     private val droppedMotionRegions = AtomicLong()
+    private data class AnalyzerSessionDiagnostics(
+        val dropReasons:Map<String,AtomicLong> = listOf("image","geometry","detector","buffer_copy","buffer_insert","proxy_close","unexpected").associateWith { AtomicLong() },
+        val detectorCalls:AtomicLong=AtomicLong(),val detectorReturns:AtomicLong=AtomicLong(),val ringFramesInserted:AtomicLong=AtomicLong(),
+        val proxiesClosed:AtomicLong=AtomicLong(),val lateProxiesClosed:AtomicLong=AtomicLong(),
+        val staleCallbacks:AtomicLong=AtomicLong(),val callbacksAfterStop:AtomicLong=AtomicLong(),
+        @Volatile var lastFailure:String="none",@Volatile var frozen:Boolean=false
+    )
+    @Volatile private var analyzerSessionDiagnostics=AnalyzerSessionDiagnostics()
     private var startSensorTimestampNs = 0L
     @Volatile private var activeSessionId=java.util.UUID.randomUUID().toString()
     @Volatile private var sessionStartedUtcMs=System.currentTimeMillis()
     @Volatile private var diagnosticViewMode=DiagnosticVisualMode.NORMALE
     @Volatile private var lastObservedCrop=NormalizedCrop.FULL
+    @Volatile private var lastObservedRotation=0
     @Volatile private var lastMaskBuildNs=0L
     private var latestMotionResult: MotionFrameResult? = null
     private var lastMotionOverlayUpdateNs = 0L
     private var lastDetailRenderNs = 0L
     private var lastMotionStatsUpdateNs = 0L
     private var detailedDiagnostics = true
+    private var minimumPerformanceMode = false
+    @Volatile private var sessionMotionConfig:MotionConfig?=null
+    @Volatile private var sessionBufferDurationMs=1000L
+    @Volatile private var sessionBufferMaxBytes=64L*1024*1024
+    @Volatile private var sessionPreviewScaleTypeName="FILL_CENTER"
+    @Volatile private var sessionGeometrySamples=ConcurrentHashMap.newKeySet<String>()
+    @Volatile private var sessionMode=3
     private var autoDetecting = false
     @Volatile private var stopping = false
+    @Volatile private var sessionState = SessionLifecycleState.IDLE
+    private val sessionLifecycle=SessionLifecycleMachine()
+    @Volatile private var sessionGeneration=0L
+    @Volatile private var forceCloseAction:(()->Unit)?=null
     @Volatile private var acquisitionUnbound = false
     @Volatile private var cachedMotionStats: Percentiles? = null
     @Volatile private var activePhotoOffsets = listOf(-300,-150,0,150,300)
@@ -199,6 +235,7 @@ class MainActivity : ComponentActivity() {
     private var frozenDurationNs = 0L
     private var startProcessed = 0L
     private var frozenProcessed = 0L
+    @Volatile private var finalSessionSnapshot:FrozenSessionSnapshot?=null
     @Volatile private var lastExportUri: Uri? = null
     @Volatile private var lastExportMime: String? = null
     @Volatile private var stopRequestedElapsedNs = 0L
@@ -208,26 +245,59 @@ class MainActivity : ComponentActivity() {
     private val jpegResults = mutableListOf<String>(); private val stressResults = mutableListOf<String>()
     private var lastJpeg: File? = null
     private var cameraProvider: ProcessCameraProvider? = null
+    @Volatile private var previewOutputTransform:OutputTransform?=null
+    @Volatile private var sessionPreviewOutputTransform:OutputTransform?=null
+    // The Y plane is consumed in ImageProxy buffer coordinates (native width/height).
+    // Keep the OutputTransform in that same unrotated coordinate system; rotation is
+    // already represented by PreviewView's transform and must not be applied twice.
+    private val imageProxyTransformFactory=ImageProxyTransformFactory().apply { setUsingCropRect(true);setUsingRotationDegrees(FrameCoordinateContract.IMAGE_PROXY_TRANSFORM_USES_ROTATION_DEGREES) }
+    @Volatile private var cameraSensorOrientation:Int?=null
+    @Volatile private var cameraTargetRotation:Int=android.view.Surface.ROTATION_0
+    @Volatile private var viewPortDescription="not-ready"
     @Volatile private var sensorToElapsedOffsetNs = 0L
     @Volatile private var sourceRealtime = false
 
     private val permission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { if (it) initializeCamera() else status("Permesso camera necessario") }
+    private val cameraTransitions=ConcurrentLinkedQueue<String>()
+    @Volatile private var previewRecoveryAttempts=0
+    @Volatile private var previewRecoveryGeneration=0L
+    private fun recordCameraTransition(value:String) {
+        val entry="${SystemClock.elapsedRealtime()}ms $value"
+        cameraTransitions.add(entry);while(cameraTransitions.size>80) cameraTransitions.poll()
+        android.util.Log.i("GranVolpeCamera",entry)
+    }
 
-    override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); makeUi(); restoreOperatorConfig();configureDetectionProfileListener();loadEvents(); if (hasPermission()) initializeCamera() else permission.launch(Manifest.permission.CAMERA) }
+    override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); makeUi(); restoreOperatorConfig();configureDetectionProfileListener();loadEvents(); sessionState=SessionLifecycleState.READY;sessionLifecycle.ready(); if (hasPermission()) initializeCamera() else permission.launch(Manifest.permission.CAMERA) }
     private fun hasPermission() = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
     private fun makeUi() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        appRoot = root
         previewFrame = FrameLayout(this)
         preview = PreviewView(this).apply { scaleType = PreviewView.ScaleType.FILL_CENTER }
+        preview.addOnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> refreshPreviewOutputTransform() }
+        preview.previewStreamState.observe(this) { streamState ->
+            recordCameraTransition("PreviewStreamState=$streamState visible=${preview.visibility==View.VISIBLE} attached=${preview.isAttachedToWindow} size=${preview.width}x${preview.height}")
+            if(streamState==PreviewView.StreamState.STREAMING) refreshPreviewOutputTransform()
+            else { previewOutputTransform=null;if(preview.isAttachedToWindow&&preview.visibility==View.VISIBLE) schedulePreviewWatchdog() }
+            if(streamState==PreviewView.StreamState.STREAMING) { previewRecoveryAttempts=0;previewRecoveryGeneration++ }
+        }
         previewFrame.addView(preview, FrameLayout.LayoutParams(-1, -1))
         motionOverlay = MotionOverlayView(this) { next -> detector.config = next.copy(direction = MotionDirection.BOTH,crossingMode=crossingMode) }
+        motionOverlay.onGeometryEditFinished={
+            val error=FinishLineValidator.error(detector.config.zone,detector.config.finishLine)
+            lineConfirmed=error==null
+            operatorStatus.text=error ?: "Traguardo valido"
+            if(::startButton.isInitialized) startButton.isEnabled=error==null
+            if(error!=null) Toast.makeText(this,error,Toast.LENGTH_LONG).show()
+            if(error==null) saveOperatorConfig()
+        }
         motionOverlay.visibility = View.GONE
         previewFrame.addView(motionOverlay, FrameLayout.LayoutParams(-1, -1))
         root.addView(previewFrame, LinearLayout.LayoutParams(-1, dp(230)))
-        operatorStatus = TextView(this).apply { textSize = 14f; text = "Pronto"; setPadding(dp(8),dp(4),dp(8),dp(4)) }
+        operatorStatus = TextView(this).apply { textSize = 14f; text = "Pronto";maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END;setPadding(dp(8),dp(4),dp(8),dp(4)) }
         root.addView(operatorStatus)
-        val quickMotion=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;visibility=View.GONE }
+        quickMotion=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;visibility=View.GONE }
         cameraPositionQuick=Button(this).apply { text="POSIZIONE\nFRONTALE";textSize=10f;setOnClickListener { chooseCameraPosition() } }
         photoProfileQuick=Button(this).apply { text="PROFILO FOTOGRAFICO\nSTANDARD · 5 offset";textSize=10f;setOnClickListener {
             val labels=listOf("STANDARD · -300, -150, 0, +150, +300 ms","RAPIDO · -200, -100, 0, +100, +200 ms","SPRINT · -100, -50, 0, +50, +100 ms","Personalizzato")
@@ -235,16 +305,19 @@ class MainActivity : ComponentActivity() {
         } }
         overlayQuick=Button(this).apply { text="Overlay diagnostico: OFF";textSize=10f;setOnClickListener { diagnosticsToggle.isChecked=!diagnosticsToggle.isChecked } }
         quickMotion.addView(cameraPositionQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(photoProfileQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(overlayQuick,LinearLayout.LayoutParams(0,dp(58),1f));root.addView(quickMotion)
-        val viewModeRow=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;visibility=View.GONE;gravity=android.view.Gravity.CENTER_VERTICAL }
+        viewModeRow=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;visibility=View.GONE;gravity=android.view.Gravity.CENTER_VERTICAL }
         viewModeRow.addView(TextView(this).apply { text="VISUALIZZAZIONE";setPadding(dp(8),0,dp(8),0) })
         visualizationSpinner=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("NORMALE","TRACKING","MOVIMENTO","GEOMETRIA"));contentDescription="Modalità visualizzazione diagnostica" }
         viewModeRow.addView(visualizationSpinner,LinearLayout.LayoutParams(0,dp(48),1f));root.addView(viewModeRow)
         visualizationSpinner.onItemSelectedListener=simpleSelection { index -> diagnosticViewMode=DiagnosticVisualMode.entries[index.coerceIn(0,DiagnosticVisualMode.entries.lastIndex)];motionOverlay.visualMode=diagnosticViewMode;motionOverlay.invalidate() }
-        val scroll = ScrollView(this); val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(4), dp(8), dp(8)) }
+        val scroll = ScrollView(this);settingsScroll=scroll; val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(4), dp(8), dp(8)) };settingsContainer=controls
+        controls.addView(Button(this).apply { text="← OPERATIVO";minHeight=dp(52);setOnClickListener { showScreen(AppScreen.DETECTION) } })
         scroll.addView(controls); root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         fun collapsible(parent:LinearLayout,title:String,expanded:Boolean=false):LinearLayout {
-            val body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;visibility=if(expanded) View.VISIBLE else View.GONE }
-            val header=Button(this).apply { text=(if(expanded) "▾ " else "▸ ")+title;setOnClickListener { val show=body.visibility!=View.VISIBLE;body.visibility=if(show) View.VISIBLE else View.GONE;text=(if(show) "▾ " else "▸ ")+title } }
+            val key="sectionOpen."+title.substringAfter(". ").lowercase().replace(' ','_')
+            val initial=preferences.getBoolean(key,expanded)
+            val body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;visibility=if(initial) View.VISIBLE else View.GONE }
+            val header=Button(this).apply { text=(if(initial) "▾ " else "▸ ")+title;minHeight=dp(48);setOnClickListener { val show=body.visibility!=View.VISIBLE;body.visibility=if(show) View.VISIBLE else View.GONE;text=(if(show) "▾ " else "▸ ")+title;preferences.edit().putBoolean(key,show).apply() } }
             parent.addView(header);parent.addView(body);return body
         }
         val acquisitionBody=collapsible(controls,"1. ACQUISIZIONE",true)
@@ -260,10 +333,25 @@ class MainActivity : ComponentActivity() {
         label("Buffer"); bufferType = spinner(listOf("Solo luminanza", "Completo a colori"))
         memory = integerParameter(acquisitionBody,"Limite memoria buffer",8,128,8,"MiB",64) { if(!restoringOperatorConfig)saveDetectionConfig() }
         roi = EditText(this).apply { hint = "ROI centrale: percentuale (default 100)"; setText("100"); inputType = 2 }; acquisitionBody.addView(roi)
-        val buttons = LinearLayout(this)
+        acquisitionBody.addView(Button(this).apply {
+            text="APPLICA CONFIGURAZIONE COLLAUDO"
+            setOnClickListener { applyTrialConfiguration() }
+        })
+        val buttons = LinearLayout(this);captureButtons=buttons
         fun button(text: String, action: () -> Unit) { buttons.addView(Button(this).apply { this.text = text; setOnClickListener { action() } }, LinearLayout.LayoutParams(0, dp(48), 1f)) }
-        startButton=Button(this).apply { text="Avvia"; setOnClickListener { if(mode.selectedItemPosition==5) checkGeometryCompatibility();if(mode.selectedItemPosition==5 && !lineConfirmed) { Toast.makeText(this@MainActivity,"Configura e conferma la linea per questa geometria",Toast.LENGTH_LONG).show();return@setOnClickListener };if(mode.selectedItemPosition==5) { autoDetecting=true; detector.resetModel();motionOverlay.finishLineConfiguration();lineEditing=false;configureFinishLineButton.isEnabled=false;confirmFinishLineButton.isEnabled=false }; startCapture() } }
-        stopButton=Button(this).apply { text="Arresta"; setOnClickListener { autoDetecting=false; stopCapture() } }
+        startButton=Button(this).apply { text="AVVIA"; setOnClickListener {
+            if(mode.selectedItemPosition==5) {
+                checkGeometryCompatibility()
+                val geometryError=FinishLineValidator.error(detector.config.zone,detector.config.finishLine)
+                if(geometryError!=null) { operatorStatus.text=geometryError;Toast.makeText(this@MainActivity,geometryError,Toast.LENGTH_LONG).show();return@setOnClickListener }
+                if(!lineConfirmed) { operatorStatus.text="Correggi o riposiziona la linea sulla preview";return@setOnClickListener }
+                autoDetecting=true;detector.resetModel();motionOverlay.finishLineConfiguration();lineEditing=false
+            }
+            startCapture()
+        } }
+        stopButton=Button(this).apply { text="STOP"; setOnClickListener { if(sessionState==SessionLifecycleState.STOPPING) forceCloseAction?.invoke() else { autoDetecting=false; stopCapture() } } }
+        startButton.setBackgroundColor(0xff16803c.toInt());startButton.setTextColor(android.graphics.Color.WHITE)
+        stopButton.setBackgroundColor(0xffb3261e.toInt());stopButton.setTextColor(android.graphics.Color.WHITE)
         buttons.addView(startButton,LinearLayout.LayoutParams(0,dp(48),1f)); buttons.addView(stopButton,LinearLayout.LayoutParams(0,dp(48),1f))
         button("Azzera") { autoDetecting=false; resetStats() }; root.addView(buttons)
         val actions = LinearLayout(this)
@@ -274,6 +362,7 @@ class MainActivity : ComponentActivity() {
         motionControls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; visibility = View.GONE; setPadding(dp(4),dp(6),dp(4),dp(6)) }
         controls.addView(motionControls)
         val geometryBody=collapsible(motionControls,"2. POSIZIONE E TRAGUARDO",true)
+        finishGeometryBody=geometryBody
         val detectionBody=collapsible(motionControls,"3. RILEVAMENTO",true)
         val photoBody=collapsible(motionControls,"4. PROFILO FOTOGRAFICO",false)
         val bufferBody=collapsible(motionControls,"5. BUFFER E MEMORIA",false)
@@ -293,9 +382,9 @@ class MainActivity : ComponentActivity() {
         hysteresisInput=integerParameter(detectionBody,"Isteresi linea",3,80,1,"millesimi normalizzati",(MotionConfig().lineHysteresis*1000).toInt()) { detector.config=detector.config.copy(lineHysteresis=it/1000f);onDetectionSettingsChanged() }
         detectionBody.addView(TextView(this).apply { text="Punto inferiore stimato sulla regione Y con movimento; non identifica piedi o persone. Isteresi più alta riduce oscillazioni ma può ritardare il crossing." })
         geometryBody.addView(TextView(this).apply { text="TRAGUARDO FINITO · segmento A–B · la freccia verde indica il verso valido";textSize=14f })
-        configureFinishLineButton=Button(this).apply { text="CONFIGURA TRAGUARDO";setOnClickListener { if(active){Toast.makeText(this@MainActivity,"Arresta prima di modificare il traguardo",Toast.LENGTH_SHORT).show()}else{lineEditing=true;lineConfirmed=false;motionOverlay.beginFinishLineConfiguration();confirmFinishLineButton.isEnabled=true;operatorStatus.text="Tocca A poi B sull'anteprima; poi trascina gli estremi per rifinire."} } };geometryBody.addView(configureFinishLineButton)
-        confirmFinishLineButton=Button(this).apply { text="CONFERMA";isEnabled=false;setOnClickListener { if(active)return@setOnClickListener;if(lineEditing && !motionOverlay.lineDefinitionComplete){Toast.makeText(this@MainActivity,"Definisci prima entrambi gli estremi A e B",Toast.LENGTH_SHORT).show();return@setOnClickListener};lineConfirmed=true;lineEditing=false;motionOverlay.finishLineConfiguration();saveOperatorConfig();operatorStatus.text="Traguardo confermato · ${cameraPositionMode.name} · verso ${crossingMode.name}";configureFinishLineButton.isEnabled=true;confirmFinishLineButton.isEnabled=false } };geometryBody.addView(confirmFinishLineButton)
-        geometryBody.addView(Button(this).apply { text="RIPRISTINA";setOnClickListener { if(!active){setDefaultFinishLine();lineConfirmed=false;motionOverlay.updateConfig(detector.config);operatorStatus.text="Linea iniziale ripristinata: riconfigurare e confermare."} } })
+        configureFinishLineButton=Button(this).apply { text="MODIFICA LINEA NELLA PREVIEW";setOnClickListener { if(active){Toast.makeText(this@MainActivity,"Arresta prima di modificare il traguardo",Toast.LENGTH_SHORT).show()}else{lineEditing=false;motionOverlay.finishLineConfiguration();operatorStatus.text="Trascina A, B o la linea intera; al rilascio la validazione è automatica.";showScreen(AppScreen.DETECTION)} } };geometryBody.addView(configureFinishLineButton)
+        confirmFinishLineButton=Button(this).apply { text="CONFERMA (compatibilità)";visibility=View.GONE;isEnabled=false };geometryBody.addView(confirmFinishLineButton)
+        geometryBody.addView(Button(this).apply { text="RIPRISTINA LINEA";setOnClickListener { if(!active){setDefaultFinishLine();lineConfirmed=FinishLineValidator.error(detector.config.zone,detector.config.finishLine)==null;motionOverlay.updateConfig(detector.config);if(lineConfirmed) saveOperatorConfig();operatorStatus.text=if(lineConfirmed) "Linea iniziale valida" else "Correggi la linea sulla preview"} } })
         geometryBody.addView(Button(this).apply { text="INVERTI DIREZIONE";setOnClickListener { if(!active){detector.config=detector.config.copy(finishLine=detector.config.finishLine.copy(validSide=-detector.config.finishLine.validSide));motionOverlay.updateConfig(detector.config);if(lineConfirmed)saveOperatorConfig()} } })
         geometryBody.addView(TextView(this).apply { text="DIREZIONE DI ATTRAVERSAMENTO" })
         directionSpinner=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("Verso valido","Verso inverso","Entrambe le direzioni"));geometryBody.addView(this) }
@@ -306,6 +395,14 @@ class MainActivity : ComponentActivity() {
         storageLimit=integerParameter(bufferBody,"Limite archivio foto",16,2048,16,"MiB",512) { }
         bufferBody.addView(Button(this).apply { text="Ricalibra sfondo";setOnClickListener { detector.resetModel();operatorStatus.text="Calibrazione sfondo…" } })
         diagnosticsToggle=CheckBox(this).apply { text="Report dettagliato";isChecked=false;setOnCheckedChangeListener { _,checked -> detailedDiagnostics=checked;panel.visibility=if(checked)View.VISIBLE else View.GONE;overlayQuick.text=if(checked)"Report diagnostico: ON" else "Report diagnostico: OFF" } };diagnosticsBody.addView(diagnosticsToggle)
+        minPerformanceToggle=CheckBox(this).apply {
+            text="PRESTAZIONI MINIME (overlay e diagnostica costosa disattivati)"
+            setOnCheckedChangeListener { _,checked ->
+                minimumPerformanceMode=checked
+                if(checked) { diagnosticViewMode=DiagnosticVisualMode.NORMALE;visualizationSpinner.setSelection(0);motionOverlay.visualMode=DiagnosticVisualMode.NORMALE;detailedDiagnostics=false;diagnosticsToggle.isChecked=false;panel.visibility=View.GONE }
+                savePersistentUiState()
+            }
+        };diagnosticsBody.addView(minPerformanceToggle)
         val hardwareButton=Button(this).apply { text="Capacità fotocamere Camera2";setOnClickListener { hardwarePanel.visibility=if(hardwarePanel.visibility==View.VISIBLE)View.GONE else View.VISIBLE;if(hardwarePanel.visibility==View.VISIBLE)hardwarePanel.text=hardwareReport() } };diagnosticsBody.addView(hardwareButton)
         hardwarePanel=TextView(this).apply { textSize=11f;setTextIsSelectable(true);visibility=View.GONE };diagnosticsBody.addView(hardwarePanel)
         diagnosticsBody.addView(Button(this).apply { text="Copia report hardware";setOnClickListener { copyText("Capacità Camera2",hardwareReport()) } })
@@ -314,26 +411,89 @@ class MainActivity : ComponentActivity() {
         historyBody.addView(Button(this).apply { text="Esporta ZIP sessione con foto…";setOnClickListener { confirmSessionZipExport() } })
         historyBody.addView(Button(this).apply { text="Condividi ultimo export";setOnClickListener { shareLastExport() } })
         controls.addView(panel)
+        resultActions=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;setPadding(dp(6),dp(6),dp(6),dp(12)) }
+        fun resultAction(label:String,action:()->Unit) {
+            resultActions.addView(Button(this).apply { text=label;minHeight=dp(52);setOnClickListener { action() } },
+                LinearLayout.LayoutParams(-1,dp(54)))
+        }
+        resultAction("VISUALIZZA ARRIVI") { showEventHistory() }
+        resultAction("STATISTICHE DETTAGLIATE") { detailedDiagnostics=true;render();finalSessionSnapshot=finalSessionSnapshot?.copy(summary=panel.text?.toString().orEmpty());showScreen(AppScreen.RESULTS) }
+        resultAction("COPIA RIEPILOGO") { copySummary() }
+        resultAction("ESPORTA JSON") { exportSessionJson() }
+        resultAction("ESPORTA ZIP CON FOTO") { confirmSessionZipExport() }
+        resultAction("CONDIVIDI") { shareLastExport() }
+        resultAction("NUOVA SESSIONE") { finalSessionSnapshot=null;showScreen(AppScreen.DETECTION) }
+        controls.addView(resultActions)
+        operationButtons=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
+        fun operationButton(label:String,action:()->Unit) {
+            operationButtons.addView(Button(this).apply { text=label;minHeight=dp(52);setOnClickListener { action() } },LinearLayout.LayoutParams(0,dp(54),1f))
+        }
+        operationButton("INVERTI") { if(!active&&lineConfirmed) { detector.config=detector.config.copy(finishLine=detector.config.finishLine.copy(validSide=-detector.config.finishLine.validSide));motionOverlay.updateConfig(detector.config);saveOperatorConfig() } }
+        operationButton("RISULTATI") { showScreen(AppScreen.RESULTS) }
+        operationButton("⚙") { showScreen(AppScreen.CONFIGURATION) }
+        retryCameraButton=Button(this).apply { text="RIPROVA FOTOCAMERA";minHeight=dp(52);visibility=View.GONE;setOnClickListener { if(!active){previewRecoveryAttempts=0;initializeCamera()} } }
+        operationButtons.addView(retryCameraButton,LinearLayout.LayoutParams(0,dp(54),1f))
         mode.onItemSelectedListener=simpleSelection { selected ->
             val isMotion=selected==5
-            previewFrame.layoutParams=previewFrame.layoutParams.apply { height=dp(if(isMotion) 420 else 230) }
             motionOverlay.visibility=if(isMotion) View.VISIBLE else View.GONE
             motionControls.visibility=if(isMotion) View.VISIBLE else View.GONE
             quickMotion.visibility=if(isMotion) View.VISIBLE else View.GONE
             viewModeRow.visibility=if(isMotion) View.VISIBLE else View.GONE
             panel.visibility=if(isMotion && !detailedDiagnostics) View.GONE else View.VISIBLE
-            startButton.text=if(isMotion) "Avvia rilevamento" else "Avvia"
-            stopButton.text=if(isMotion) "Arresta rilevamento" else "Arresta"
+            startButton.text="AVVIA"
+            stopButton.text="STOP"
             render()
         }
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window,false)
+        if(buttons.childCount>2) buttons.removeViewAt(2)
+        root.removeAllViews()
+        root.addView(TextView(this).apply { text="Gran Volpe Plus · Camera Lab 1.9.1";textSize=16f;setTypeface(typeface,android.graphics.Typeface.BOLD);setPadding(dp(10),dp(3),dp(10),dp(3)) },LinearLayout.LayoutParams(-1,dp(36)))
+        root.addView(previewFrame,LinearLayout.LayoutParams(-1,0,1f))
+        root.addView(operatorStatus,LinearLayout.LayoutParams(-1,dp(40)))
+        root.addView(buttons,LinearLayout.LayoutParams(-1,dp(52)))
+        root.addView(operationButtons,LinearLayout.LayoutParams(-1,dp(52)))
+        root.addView(quickMotion)
+        root.addView(viewModeRow)
+        root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
         setContentView(root)
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root) { view, windowInsets ->
             val inset=windowInsets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars() or androidx.core.view.WindowInsetsCompat.Type.displayCutout())
             view.setPadding(inset.left,inset.top,inset.right,inset.bottom)
             windowInsets
         }
-        root.requestApplyInsets();detailedDiagnostics=false;panel.visibility=View.GONE;render()
+        root.requestApplyInsets();detailedDiagnostics=false;panel.visibility=View.GONE;render();showScreen(AppScreen.DETECTION)
+    }
+    private fun showResultsScreenIfAvailable() { if(currentScreen!=AppScreen.RESULTS) showScreen(AppScreen.RESULTS) }
+    private fun showScreen(destination:AppScreen) {
+        if(!::previewFrame.isInitialized || active && destination!=AppScreen.DETECTION) return
+        currentScreen=destination
+        val isConfig=destination==AppScreen.CONFIGURATION
+        val isDetection=destination==AppScreen.DETECTION
+        val isResults=destination==AppScreen.RESULTS
+        previewFrame.visibility=if(isDetection) View.VISIBLE else View.GONE
+        previewFrame.layoutParams=LinearLayout.LayoutParams(-1,0,if(isDetection) 1f else 0f)
+        operatorStatus.visibility=if(isDetection) View.VISIBLE else View.GONE
+        captureButtons.visibility=if(isDetection) View.VISIBLE else View.GONE
+        operationButtons.visibility=if(isDetection) View.VISIBLE else View.GONE
+        startButton.visibility=if(isDetection&&!active) View.VISIBLE else View.GONE
+        stopButton.visibility=if(isDetection&&active) View.VISIBLE else View.GONE
+        startButton.isEnabled=lineConfirmed && FinishLineValidator.error(detector.config.zone,detector.config.finishLine)==null
+        operationButtons.getChildAt(0)?.isEnabled=lineConfirmed&&!active
+        quickMotion.visibility=View.GONE
+        viewModeRow.visibility=if(isConfig&&mode.selectedItemPosition==5) View.VISIBLE else View.GONE
+        settingsContainer.visibility=if(isConfig||isResults) View.VISIBLE else View.GONE
+        settingsScroll.layoutParams=LinearLayout.LayoutParams(-1,0,if(isConfig||isResults) 1f else 0f)
+        if(isConfig) {
+            for(i in 0 until settingsContainer.childCount) settingsContainer.getChildAt(i).visibility=if(settingsContainer.getChildAt(i)===motionControls) { if(mode.selectedItemPosition==5) View.VISIBLE else View.GONE } else View.VISIBLE
+        } else if(isResults) {
+            for(i in 0 until settingsContainer.childCount) {
+                val child=settingsContainer.getChildAt(i)
+                child.visibility=if(child===panel || child===resultActions) View.VISIBLE else View.GONE
+            }
+        }
+        motionControls.visibility=if(isConfig&&mode.selectedItemPosition==5) View.VISIBLE else View.GONE
+        panel.visibility=if(isResults) View.VISIBLE else View.GONE
+        if(isDetection && ::preview.isInitialized && preview.previewStreamState.value!=PreviewView.StreamState.STREAMING) schedulePreviewWatchdog()
     }
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun updateConfirmationTime() {
@@ -372,18 +532,64 @@ class MainActivity : ComponentActivity() {
         override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) = action(position)
         override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
     }
-    private fun status(s: String) { runOnUiThread { panel.text = s } }
-    private fun initializeCamera() { ProcessCameraProvider.getInstance(this).addListener({ cameraProvider = ProcessCameraProvider.getInstance(this).get();bindPreviewOnly();status("Anteprima pronta · configura e conferma il traguardo prima di armare F.") }, ContextCompat.getMainExecutor(this)) }
+    private fun status(s: String) { runOnUiThread { panel.text = s;operatorStatus.text=s } }
+    private fun refreshPreviewOutputTransform() {
+        if(!::preview.isInitialized || preview.width<=0 || preview.height<=0) { previewOutputTransform=null;return }
+        previewOutputTransform=runCatching { preview.outputTransform }.getOrNull()
+    }
+    private fun geometryCheckpoint(stage:String) {
+        if(!::preview.isInitialized) return
+        val location=IntArray(2);preview.getLocationOnScreen(location)
+        val line=detector.config.finishLine;val transform=previewOutputTransform?.toString() ?: "unavailable"
+        sessionGeometrySamples.add("checkpoint=$stage|preview=${preview.width}x${preview.height}|screen=${location[0]},${location[1]}|crop=$lastObservedCrop|rotation=$lastObservedRotation|targetRotation=$cameraTargetRotation|transform=$transform|roi=${detector.config.zone}|A=${line.a}|B=${line.b}|validSide=${line.validSide}")
+    }
+    private fun initializeCamera() {
+        recordCameraTransition("initialize requested lifecycle=${lifecycle.currentState}")
+        operatorStatus.text="INIZIALIZZAZIONE FOTOCAMERA…";retryCameraButton.visibility=View.GONE
+        val future=ProcessCameraProvider.getInstance(this)
+        future.addListener({
+            runCatching { future.get() }.onSuccess { provider ->
+                cameraProvider=provider
+                bindPreviewOnly()
+                operatorStatus.text="Fotocamera pronta · sistema la linea e premi AVVIA"
+            }.onFailure { error ->
+                recordCameraTransition("provider error=${error.message}")
+                operatorStatus.text="Errore fotocamera · usa RIPROVA FOTOCAMERA"
+                retryCameraButton.visibility=View.VISIBLE
+            }
+        },ContextCompat.getMainExecutor(this))
+    }
 
     private fun bindPreviewOnly() {
         val provider=cameraProvider?:return
+        if(active || !::preview.isInitialized) return
         runCatching {
             val selector=ResolutionSelector.Builder().setAspectRatioStrategy(AspectRatioStrategy(AspectRatio.RATIO_16_9,AspectRatioStrategy.FALLBACK_RULE_AUTO))
                 .setResolutionStrategy(ResolutionStrategy(android.util.Size(1280,720),ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()
-            val previewOnly=Preview.Builder().setResolutionSelector(selector).build().also { it.setSurfaceProvider(preview.surfaceProvider) }
-            provider.unbindAll();provider.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,previewOnly)
-            preview.post { checkGeometryCompatibility() }
-        }.onFailure { status("Anteprima non disponibile: ${it.message}") }
+            val previewOnly=Preview.Builder().setTargetRotation(preview.display?.rotation ?: android.view.Surface.ROTATION_0).setResolutionSelector(selector).build().also { it.setSurfaceProvider(preview.surfaceProvider) }
+            provider.unbindAll();val camera=provider.bindToLifecycle(this,CameraSelector.DEFAULT_BACK_CAMERA,previewOnly)
+            camera.cameraInfo.cameraState.observe(this) { cameraState ->
+                recordCameraTransition("CameraState=${cameraState.type} error=${cameraState.error?.code ?: "none"}")
+                if(cameraState.error!=null && !active) { operatorStatus.text="Errore fotocamera · usa RIPROVA FOTOCAMERA";retryCameraButton.visibility=View.VISIBLE }
+            }
+            preview.post { refreshPreviewOutputTransform();checkGeometryCompatibility();geometryCheckpoint("CAMERA_READY");schedulePreviewWatchdog() }
+        }.onFailure { error -> recordCameraTransition("preview bind error=${error.message}");operatorStatus.text="Anteprima non disponibile · usa RIPROVA FOTOCAMERA";retryCameraButton.visibility=View.VISIBLE }
+    }
+    private fun schedulePreviewWatchdog() {
+        val generation=++previewRecoveryGeneration
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            if(generation!=previewRecoveryGeneration || active || currentScreen!=AppScreen.DETECTION || !preview.isAttachedToWindow || preview.visibility!=View.VISIBLE) return@postDelayed
+            if(preview.previewStreamState.value==PreviewView.StreamState.STREAMING) return@postDelayed
+            if(previewRecoveryAttempts==0) {
+                previewRecoveryAttempts++
+                recordCameraTransition("preview watchdog recovery attempt=1")
+                bindPreviewOnly()
+            } else {
+                recordCameraTransition("preview watchdog exhausted")
+                operatorStatus.text="Fotocamera non pronta · usa RIPROVA FOTOCAMERA"
+                retryCameraButton.visibility=View.VISIBLE
+            }
+        },5_000L)
     }
 
     private fun chooseCameraPosition() {
@@ -395,8 +601,32 @@ class MainActivity : ComponentActivity() {
         }.setNegativeButton("Chiudi",null).show()
     }
     private fun setDefaultFinishLine() {
-        val line=when(cameraPositionMode) { CameraPositionMode.FRONTALE->FinishLine.FRONT;CameraPositionMode.OBLIQUA->FinishLine.OBLIQUE;CameraPositionMode.LATERALE->FinishLine.LATERAL }
-        detector.config=detector.config.copy(finishLine=line,crossingMode=crossingMode,direction=MotionDirection.BOTH)
+        val line=when(cameraPositionMode) { CameraPositionMode.FRONTALE->FinishGeometryPresets.FRONT_LINE;CameraPositionMode.OBLIQUA->FinishLine.OBLIQUE;CameraPositionMode.LATERALE->FinishLine.LATERAL }
+        val zone=if(cameraPositionMode==CameraPositionMode.FRONTALE) FinishGeometryPresets.FRONT_ZONE else detector.config.zone
+        detector.config=detector.config.copy(zone=zone,finishLine=line,crossingMode=crossingMode,direction=MotionDirection.BOTH)
+    }
+    private fun applyTrialConfiguration() {
+        if(active || stopping) { Toast.makeText(this,"Arresta la sessione prima di applicare la configurazione",Toast.LENGTH_LONG).show();return }
+        restoringOperatorConfig=true
+        mode.setSelection(5);resolution.setSelection(1);fps.setSelection(4);bufferType.setSelection(1)
+        duration.setSelection(1);memory.setText("64");cameraPositionMode=CameraPositionMode.FRONTALE
+        photoProfile.setSelection(PhotoProfile.RAPIDO.ordinal)
+        detectionProfileSpinner.setSelection(DetectionProfile.COLLAUDO_FRONTALE.ordinal)
+        detector.config=DetectionProfiles.apply(DetectionProfile.COLLAUDO_FRONTALE,detector.config)
+        sensitivityInput.setText(detector.config.sensitivity.toString());minimumAreaInput.setText(detector.config.minimumAreaPercent.toString())
+        confirmationFramesInput.setText(detector.config.confirmationFrames.toString());lowerReferenceInput.setText(detector.config.lowerReferencePercent.toString())
+        hysteresisInput.setText((detector.config.lineHysteresis*1000).toInt().toString())
+        sampleStepSpinner.setSelection(listOf(4,8,12,16).indexOf(detector.config.sampleStep).coerceAtLeast(0));updateConfirmationTime()
+        diagnosticsToggle.isChecked=true;minPerformanceToggle.isChecked=false
+        val geometryValid=FinishLineValidator.error(detector.config.zone,detector.config.finishLine)==null
+        if(!geometryValid) setDefaultFinishLine()
+        cameraPositionQuick.text="POSIZIONE\nFRONTALE"
+        motionOverlay.updateConfig(detector.config)
+        restoringOperatorConfig=false
+        saveOperatorConfig();saveDetectionConfig();savePersistentUiState()
+        operatorStatus.text="Configurazione collaudo applicata · fallback effettivi: analisi $actualSize, preview $previewSize"
+        showScreen(AppScreen.DETECTION)
+        Toast.makeText(this,"Configurazione collaudo applicata",Toast.LENGTH_SHORT).show()
     }
     private fun geometrySignature():String {
         val manager=getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
@@ -406,19 +636,23 @@ class MainActivity : ComponentActivity() {
         return "$cameraId|sensor=$orientation|display=${preview.display?.rotation ?: 0}|request=${resolution.selectedItem ?: "1280x720"}|previewAspect=${vw.toFloat()/vh}"
     }
     private fun checkGeometryCompatibility() {
-        if(!preferences.getBoolean("lineConfirmed",false)) return
         val current=geometrySignature();savedGeometrySignature=preferences.getString("geometrySignature",null)
-        if(!FinishLineConfigPolicy.compatible(true,savedGeometrySignature,current)) {
-            lineConfirmed=false;operatorStatus.text="Geometria anteprima/crop cambiata: riconferma la linea prima di armare."
-            confirmFinishLineButton.isEnabled=false
-        } else { lineConfirmed=true;operatorStatus.text="Traguardo ${cameraPositionMode.name} ripristinato · confermato per questa geometria." }
+        if(savedGeometrySignature==null) {
+            lineConfirmed=FinishLineValidator.error(detector.config.zone,detector.config.finishLine)==null
+            if(lineConfirmed) saveOperatorConfig()
+        } else if(!FinishLineConfigPolicy.compatible(true,savedGeometrySignature,current)) {
+            lineConfirmed=false;operatorStatus.text="Campo visivo cambiato: trascina la linea sulla preview per riallinearla."
+        } else lineConfirmed=FinishLineValidator.error(detector.config.zone,detector.config.finishLine)==null
+        if(::startButton.isInitialized) startButton.isEnabled=lineConfirmed
     }
     private fun saveOperatorConfig() {
         val line=detector.config.finishLine
         savedGeometrySignature=geometrySignature()
         preferences.edit().putString("cameraPosition",cameraPositionMode.name).putString("crossingMode",crossingMode.name)
             .putFloat("lineAx",line.a.x).putFloat("lineAy",line.a.y).putFloat("lineBx",line.b.x).putFloat("lineBy",line.b.y).putInt("lineSide",line.validSide)
-            .putInt("photoProfile",photoProfile.selectedItemPosition).putBoolean("lineConfirmed",lineConfirmed).putString("geometrySignature",savedGeometrySignature).apply()
+            .putInt("photoProfile",photoProfile.selectedItemPosition).putString("photoOffsets",photoOffsets.text.toString())
+            .putInt("storageLimitMiB",storageLimit.text.toString().toIntOrNull()?.coerceIn(16,2048)?:512)
+            .putBoolean("lineConfirmed",lineConfirmed).putString("geometrySignature",savedGeometrySignature).apply()
     }
     private fun saveDetectionConfig() {
         val c=detector.config
@@ -433,7 +667,7 @@ class MainActivity : ComponentActivity() {
         saveOperatorConfig()
         preferences.edit().putInt("mode",mode.selectedItemPosition).putInt("resolution",resolution.selectedItemPosition)
             .putInt("fps",fps.selectedItemPosition).putInt("bufferType",bufferType.selectedItemPosition)
-            .putInt("visualization",visualizationSpinner.selectedItemPosition).putBoolean("detailedDiagnostics",detailedDiagnostics)
+            .putInt("visualization",visualizationSpinner.selectedItemPosition).putBoolean("detailedDiagnostics",detailedDiagnostics).putBoolean("minimumPerformance",minimumPerformanceMode)
             .putString("photoOffsets",photoOffsets.text.toString()).apply()
         if(::detectionProfileSpinner.isInitialized) saveDetectionConfig()
     }
@@ -466,45 +700,88 @@ class MainActivity : ComponentActivity() {
         motionOverlay.visualMode=diagnosticViewMode
         detailedDiagnostics=preferences.getBoolean("detailedDiagnostics",false)
         diagnosticsToggle.isChecked=detailedDiagnostics
+        minimumPerformanceMode=preferences.getBoolean("minimumPerformance",false)
+        minPerformanceToggle.isChecked=minimumPerformanceMode
+        if(minimumPerformanceMode) { detailedDiagnostics=false;diagnosticsToggle.isChecked=false;visualizationSpinner.setSelection(0);diagnosticViewMode=DiagnosticVisualMode.NORMALE;motionOverlay.visualMode=diagnosticViewMode }
         panel.visibility=if(detailedDiagnostics) View.VISIBLE else View.GONE
         val base=MotionConfig()
         val profile=runCatching { DetectionProfile.valueOf(preferences.getString("detectionProfile",DetectionProfile.BASE.name)!!) }.getOrDefault(DetectionProfile.BASE)
-        val savedZone=runCatching { NormalizedZone(preferences.getFloat("roiLeft",base.zone.left),preferences.getFloat("roiTop",base.zone.top),preferences.getFloat("roiRight",base.zone.right),preferences.getFloat("roiBottom",base.zone.bottom)) }.getOrDefault(base.zone)
+        val savedZone=runCatching { NormalizedZone(preferences.getFloat("roiLeft",FinishGeometryPresets.FRONT_ZONE.left),preferences.getFloat("roiTop",FinishGeometryPresets.FRONT_ZONE.top),preferences.getFloat("roiRight",FinishGeometryPresets.FRONT_ZONE.right),preferences.getFloat("roiBottom",FinishGeometryPresets.FRONT_ZONE.bottom)) }.getOrDefault(FinishGeometryPresets.FRONT_ZONE)
         detector.config=detector.config.copy(zone=savedZone,sensitivity=preferences.getInt("detectionSensitivity",base.sensitivity).coerceIn(1,100),minimumAreaPercent=preferences.getInt("detectionMinimumArea",base.minimumAreaPercent).coerceIn(1,50),sampleStep=preferences.getInt("detectionSampleStep",base.sampleStep).takeIf { it in listOf(4,8,12,16) }?:base.sampleStep,confirmationFrames=preferences.getInt("detectionConfirmationFrames",base.confirmationFrames).coerceIn(1,6),lowerReferencePercent=preferences.getInt("detectionLowerReference",base.lowerReferencePercent).coerceIn(55,98),lineHysteresis=preferences.getFloat("detectionHysteresis",base.lineHysteresis).coerceIn(.003f,.08f))
         sensitivityInput.setText(detector.config.sensitivity.toString());minimumAreaInput.setText(detector.config.minimumAreaPercent.toString());confirmationFramesInput.setText(detector.config.confirmationFrames.toString());lowerReferenceInput.setText(detector.config.lowerReferencePercent.toString());hysteresisInput.setText((detector.config.lineHysteresis*1000).toInt().toString())
         sampleStepSpinner.setSelection(listOf(4,8,12,16).indexOf(detector.config.sampleStep).coerceAtLeast(0));detectionProfileSpinner.setSelection(profile.ordinal)
         memory.setText(preferences.getInt("bufferMemoryMiB",64).coerceIn(8,128).toString());duration.setSelection(listOf(500,1000,2000).indexOf(preferences.getInt("bufferDurationMs",1000)).takeIf { it>=0 }?:1)
+        storageLimit.setText(preferences.getInt("storageLimitMiB",512).coerceIn(16,2048).toString())
         cameraPositionMode=runCatching { CameraPositionMode.valueOf(preferences.getString("cameraPosition",CameraPositionMode.FRONTALE.name)!!) }.getOrDefault(CameraPositionMode.FRONTALE)
         crossingMode=runCatching { CrossingMode.valueOf(preferences.getString("crossingMode",CrossingMode.VALID_DIRECTION.name)!!) }.getOrDefault(CrossingMode.VALID_DIRECTION)
-        val defaults=when(cameraPositionMode) { CameraPositionMode.FRONTALE->FinishLine.FRONT;CameraPositionMode.OBLIQUA->FinishLine.OBLIQUE;CameraPositionMode.LATERALE->FinishLine.LATERAL }
+        if(!preferences.contains("lineAx")) cameraPositionMode=CameraPositionMode.FRONTALE
+        val defaults=when(cameraPositionMode) { CameraPositionMode.FRONTALE->FinishGeometryPresets.FRONT_LINE;CameraPositionMode.OBLIQUA->FinishLine.OBLIQUE;CameraPositionMode.LATERALE->FinishLine.LATERAL }
         val line=runCatching { FinishLine(NormalizedPoint(preferences.getFloat("lineAx",defaults.a.x),preferences.getFloat("lineAy",defaults.a.y)),NormalizedPoint(preferences.getFloat("lineBx",defaults.b.x),preferences.getFloat("lineBy",defaults.b.y)),preferences.getInt("lineSide",defaults.validSide)) }.getOrDefault(defaults)
         detector.config=detector.config.copy(finishLine=line,crossingMode=crossingMode,direction=MotionDirection.BOTH)
-        photoProfile.setSelection(preferences.getInt("photoProfile",0).coerceIn(0,PhotoProfile.entries.size))
+        photoProfile.setSelection(preferences.getInt("photoProfile",PhotoProfile.RAPIDO.ordinal).coerceIn(0,PhotoProfile.entries.size))
         if(photoProfile.selectedItemPosition==PhotoProfile.entries.size) photoOffsets.setText(preferences.getString("photoOffsets",photoOffsets.text.toString()))
         directionSpinner.setSelection(crossingMode.ordinal)
         cameraPositionQuick.text="POSIZIONE\n${cameraPositionMode.name}"
         savedGeometrySignature=preferences.getString("geometrySignature",null)
         motionOverlay.updateConfig(detector.config)
-        lineConfirmed=preferences.getBoolean("lineConfirmed",false)
+        lineConfirmed=preferences.getBoolean("lineConfirmed",FinishLineValidator.error(detector.config.zone,detector.config.finishLine)==null)
+        val schema=preferences.getInt("uiSchemaVersion",0)
+        if(schema<11) {
+            mode.setSelection(5);resolution.setSelection(1);fps.setSelection(4);bufferType.setSelection(1)
+            duration.setSelection(1);memory.setText("64")
+            if(!preferences.contains("cameraPosition")) cameraPositionMode=CameraPositionMode.FRONTALE
+            if(!preferences.contains("detectionProfile") || profile!=DetectionProfile.PERSONALIZZATO) {
+                detectionProfileSpinner.setSelection(DetectionProfile.COLLAUDO_FRONTALE.ordinal)
+                detector.config=DetectionProfiles.apply(DetectionProfile.COLLAUDO_FRONTALE,detector.config)
+            }
+            if(!preferences.contains("photoProfile")) photoProfile.setSelection(PhotoProfile.RAPIDO.ordinal)
+            diagnosticsToggle.isChecked=true;detailedDiagnostics=true;minPerformanceToggle.isChecked=false;minimumPerformanceMode=false
+            visualizationSpinner.setSelection(DiagnosticVisualMode.NORMALE.ordinal);motionOverlay.visualMode=DiagnosticVisualMode.NORMALE
+            lineConfirmed=lineConfirmed || FinishLineValidator.error(detector.config.zone,detector.config.finishLine)==null
+            preferences.edit().putInt("uiSchemaVersion",11).apply()
+        }
         restoringOperatorConfig=false
     }
 
     private fun startCapture() {
         val provider = cameraProvider ?: return
         if (active) return
-        if(mode.selectedItemPosition==5) { checkGeometryCompatibility();if(!lineConfirmed){Toast.makeText(this,"Conferma la linea per la geometria corrente",Toast.LENGTH_LONG).show();return} }
+        var validatedPreviewTransform:OutputTransform?=null
+        if(mode.selectedItemPosition==5) {
+            checkGeometryCompatibility()
+            if(!lineConfirmed){operatorStatus.text="Trascina A, B o la linea per riallinearla";return}
+            FinishLineValidator.error(detector.config.zone,detector.config.finishLine)?.let { operatorStatus.text=it;Toast.makeText(this,it,Toast.LENGTH_LONG).show();return }
+            refreshPreviewOutputTransform()
+            if(previewOutputTransform==null || preview.viewPort==null) {
+                val message="Geometria CameraX non pronta: attendi la preview e riprova."
+                operatorStatus.text=message;Toast.makeText(this,message,Toast.LENGTH_LONG).show();return
+            }
+            validatedPreviewTransform=previewOutputTransform
+        }
+        sessionGeneration=sessionLifecycle.begin()
         activeSessionId=java.util.UUID.randomUUID().toString();sessionStartedUtcMs=System.currentTimeMillis()
+        finalSessionSnapshot=null
         acquisitionUnbound=false
         activePhotoOffsets=parsePhotoOffsets()
+        sessionMode=mode.selectedItemPosition
+        sessionPreviewOutputTransform=validatedPreviewTransform
         activeStorageLimitMiB=storageLimit.text.toString().toLongOrNull()?.coerceIn(16,2048)?:512
+        sessionBufferDurationMs=duration.selectedItem.toString().substringBefore(' ').toLongOrNull()?:1000L
+        sessionBufferMaxBytes=(memory.text.toString().toLongOrNull()?:64L)*1024*1024
+        sessionPreviewScaleTypeName=preview.scaleType.name
+        sessionMotionConfig=detector.config
+        sessionGeometrySamples=ConcurrentHashMap.newKeySet()
+        refreshPreviewOutputTransform();geometryCheckpoint("BEFORE_START")
         val size = when (resolution.selectedItemPosition) { 0 -> android.util.Size(640, 480); 2 -> android.util.Size(1920, 1080); else -> android.util.Size(1280, 720) }
         requestedFps = fps.selectedItem.toString()
         val ratio = if (size.width * 9 == size.height * 16) AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
         val selector = ResolutionSelector.Builder()
             .setAspectRatioStrategy(AspectRatioStrategy(ratio, AspectRatioStrategy.FALLBACK_RULE_AUTO))
             .setResolutionStrategy(ResolutionStrategy(size, ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)).build()
-        val pBuilder = Preview.Builder().setResolutionSelector(selector)
-        val aBuilder = ImageAnalysis.Builder().setResolutionSelector(selector).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+        val targetRotation=preview.display?.rotation ?: android.view.Surface.ROTATION_0
+        cameraTargetRotation=targetRotation
+        val pBuilder = Preview.Builder().setTargetRotation(targetRotation).setResolutionSelector(selector)
+        val aBuilder = ImageAnalysis.Builder().setTargetRotation(targetRotation).setResolutionSelector(selector).setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
         val target = when (fps.selectedItemPosition) { 1 -> 15; 2 -> 20; 3 -> 24; 4 -> 30; 5 -> 60; else -> 0 }
         val manager = getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
         val backId = manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK }
@@ -542,14 +819,29 @@ class MainActivity : ComponentActivity() {
         })
         val p = pBuilder.build(); p.setSurfaceProvider(preview.surfaceProvider)
         val analyzer = aBuilder.build()
+        val analyzerSessionId = activeSessionId
+        val analyzerSessionGeneration = sessionGeneration
+        val callbackDiagnostics = AnalyzerSessionDiagnostics()
+        analyzerSessionDiagnostics = callbackDiagnostics
         analyzer.setAnalyzer(cameraExecutor) { proxy ->
             val entered = SystemClock.elapsedRealtimeNanos()
+            if (analyzerSessionId != activeSessionId || analyzerSessionGeneration != sessionGeneration) {
+                closeLateAnalyzerProxy(proxy,callbackDiagnostics,stale=true)
+                return@setAnalyzer
+            }
+            if(sessionState!=SessionLifecycleState.RUNNING) {
+                closeLateAnalyzerProxy(proxy,callbackDiagnostics,stale=false)
+                return@setAnalyzer
+            }
             val imageInfo = proxy.imageInfo
             val sensor = imageInfo.timestamp
-            val activeMode = mode.selectedItemPosition
+            val activeMode = sessionMode
+            val analyzerFrameId=frameId.incrementAndGet()
             var copyNs = 0L
             var acquired = false
             var failed = false
+            var failureStage = "image"
+            var failureMessage = ""
             var gapRecorded = false
             var deferredFrame: BufferedFrame? = null
             var motionEventsThisFrame: List<MotionEvent> = emptyList()
@@ -591,22 +883,36 @@ class MainActivity : ComponentActivity() {
                     for (y in top until top + rh step 2) for (x in left until left + rw step 2) { sum += buf.get(y * plane.rowStride + x * plane.pixelStride).toInt() and 255; count++ }
                     lastLumaMean = if (count > 0) sum.toDouble() / count else Double.NaN
                 } else if (activeMode == 5) {
+                    failureStage = "geometry"
                     val plane=img.planes[0]
                     val actualCrop=NormalizedCrop(img.cropRect.left.toFloat()/img.width,img.cropRect.top.toFloat()/img.height,img.cropRect.right.toFloat()/img.width,img.cropRect.bottom.toFloat()/img.height)
                     lastObservedCrop=actualCrop
-                    val maskNow=SystemClock.elapsedRealtimeNanos();val includeMask=diagnosticViewMode==DiagnosticVisualMode.MOVIMENTO && maskNow-lastMaskBuildNs>=100_000_000L
+                    lastObservedRotation=imageInfo.rotationDegrees
+                    val previewTransform=sessionPreviewOutputTransform ?: error("Trasformazione PreviewView non disponibile all’avvio sessione")
+                    val imageTransform=imageProxyTransformFactory.getOutputTransform(proxy)
+                    val coordinateMapper=CameraXFrameCoordinateMapper(previewTransform,imageTransform,
+                        preview.width.coerceAtLeast(1),preview.height.coerceAtLeast(1),img.width,img.height)
+                    val maskNow=SystemClock.elapsedRealtimeNanos();val includeMask=!minimumPerformanceMode && diagnosticViewMode==DiagnosticVisualMode.MOVIMENTO && maskNow-lastMaskBuildNs>=100_000_000L
                     if(includeMask) lastMaskBuildNs=maskNow
+                    failureStage = "detector"
+                    callbackDiagnostics.detectorCalls.incrementAndGet()
                     val result=detector.processY(plane.buffer,plane.rowStride,plane.pixelStride,img.width,img.height,
                         imageInfo.rotationDegrees,preview.width.coerceAtLeast(1),preview.height.coerceAtLeast(1),sensor,
-                        actualCrop,includeMask)
+                        actualCrop,includeMask,coordinateMapper)
+                    callbackDiagnostics.detectorReturns.incrementAndGet()
                     motionResult=result
                     motionEventsThisFrame=result.events
-                    motionDiagnosticsByTimestamp[sensor]=MotionFrameDiagnostic(detector.config.zone,detector.config.lineAxis,
-                        detector.config.linePosition,result.regions.toList(),result.events.toList(),img.width,img.height,
-                        imageInfo.rotationDegrees,preview.width.coerceAtLeast(1),preview.height.coerceAtLeast(1),sensor,detector.config.finishLine,detector.config.crossingMode,
-                        actualCrop)
-                    motionDiagnosticTimestampOrder.add(sensor)
-                    while(motionDiagnosticsByTimestamp.size>512) motionDiagnosticTimestampOrder.poll()?.let(motionDiagnosticsByTimestamp::remove)
+                    val frameConfig=sessionMotionConfig ?: detector.config
+                    failureStage = "geometry"
+                    sessionGeometrySamples.add("analysis=${img.width}x${img.height}|rotationDegrees=${imageInfo.rotationDegrees}|targetRotation=$cameraTargetRotation|sensorOrientation=$cameraSensorOrientation|crop=$actualCrop|preview=${preview.width}x${preview.height}|scaleType=$sessionPreviewScaleTypeName|viewPort=$viewPortDescription|previewToImage=${coordinateMapper.normalizedPreviewToImage}")
+                    if(!minimumPerformanceMode) {
+                        motionDiagnosticsByTimestamp[sensor]=MotionFrameDiagnostic(frameConfig.zone,frameConfig.lineAxis,
+                            frameConfig.linePosition,result.regions.toList(),result.events.toList(),img.width,img.height,
+                            imageInfo.rotationDegrees,preview.width.coerceAtLeast(1),preview.height.coerceAtLeast(1),sensor,frameConfig.finishLine,frameConfig.crossingMode,
+                            actualCrop,analyzerFrameId,coordinateMapper.normalizedPreviewToImage)
+                        motionDiagnosticTimestampOrder.add(sensor)
+                        while(motionDiagnosticsByTimestamp.size>512) motionDiagnosticTimestampOrder.poll()?.let(motionDiagnosticsByTimestamp::remove)
+                    }
                     if(result.droppedRegions>0) droppedMotionRegions.addAndGet(result.droppedRegions.toLong())
                     synchronized(statsLock) { motionAnalysisNs.addLast(result.analysisNs); while(motionAnalysisNs.size>2000) motionAnalysisNs.removeFirst() }
                     if(result.readiness==MotionReadiness.CANDIDATE) candidateEvents.incrementAndGet()
@@ -626,6 +932,7 @@ class MainActivity : ComponentActivity() {
                     }
                 }
                 if (activeMode in 2..5) {
+                    failureStage = "buffer_copy"
                     val luma = bufferType.selectedItemPosition == 0 && activeMode == 2
                     val copyBegin = SystemClock.elapsedRealtimeNanos()
                     val pixelCount = img.width * img.height
@@ -638,7 +945,7 @@ class MainActivity : ComponentActivity() {
                         img.planes[2].buffer, img.planes[2].rowStride, img.planes[2].pixelStride,
                         img.width, img.height, luma, bytes)
                     copyNs = SystemClock.elapsedRealtimeNanos() - copyBegin
-                    deferredFrame = BufferedFrame(frameId.incrementAndGet(), sensor, entered, img.width, img.height, bytes, luma, copyNs, imageInfo.rotationDegrees)
+                    deferredFrame = BufferedFrame(analyzerFrameId, sensor, entered, img.width, img.height, bytes, luma, copyNs, imageInfo.rotationDegrees)
                     synchronized(statsLock) {
                         ringLockWaitNs += acquireWaitNs
                         if (gapRecorded && temporalGaps.isNotEmpty()) {
@@ -648,14 +955,40 @@ class MainActivity : ComponentActivity() {
                     }
                     acquired = true
                 }
-            } catch (_: Throwable) { failed = true }
+            } catch (error: Throwable) {
+                failed = true
+                failureMessage = "${error.javaClass.simpleName}: ${error.message ?: "no message"}"
+                callbackDiagnostics.dropReasons[failureStage]?.incrementAndGet()
+                callbackDiagnostics.lastFailure = "stage=$failureStage session=$analyzerSessionId frame=$analyzerFrameId $failureMessage"
+                val stageDrops = callbackDiagnostics.dropReasons[failureStage]?.get() ?: 1L
+                if (stageDrops <= 3 || stageDrops % 100L == 0L) android.util.Log.e("GranVolpeAnalyzer", callbackDiagnostics.lastFailure, error)
+            }
             finally {
-                proxy.close()
+                try {
+                    proxy.close()
+                    callbackDiagnostics.proxiesClosed.incrementAndGet()
+                } catch (error: Throwable) {
+                    failed = true
+                    callbackDiagnostics.dropReasons["proxy_close"]?.incrementAndGet()
+                    failureMessage = "${error.javaClass.simpleName}: ${error.message ?: "no message"}"
+                    callbackDiagnostics.lastFailure = "stage=proxy_close session=$analyzerSessionId frame=$analyzerFrameId $failureMessage"
+                    android.util.Log.e("GranVolpeAnalyzer", callbackDiagnostics.lastFailure, error)
+                }
                 val holdNs = SystemClock.elapsedRealtimeNanos() - entered
                 if (acquired && deferredFrame != null) synchronized(frames) {
-                    frames.durationNs = (duration.selectedItem.toString().substringBefore(' ').toLongOrNull()?:1_000L) * 1_000_000L
-                    frames.maxBytes = (memory.text.toString().toLongOrNull() ?: 64) * 1024 * 1024
-                    frames.add(deferredFrame!!)
+                    try {
+                        failureStage = "buffer_insert"
+                        frames.durationNs = sessionBufferDurationMs * 1_000_000L
+                        frames.maxBytes = sessionBufferMaxBytes
+                        frames.add(deferredFrame!!)
+                        callbackDiagnostics.ringFramesInserted.incrementAndGet()
+                    } catch (error: Throwable) {
+                        failed = true
+                        callbackDiagnostics.dropReasons["buffer_insert"]?.incrementAndGet()
+                        failureMessage = "${error.javaClass.simpleName}: ${error.message ?: "no message"}"
+                        callbackDiagnostics.lastFailure = "stage=buffer_insert session=$analyzerSessionId frame=$analyzerFrameId $failureMessage"
+                        android.util.Log.e("GranVolpeAnalyzer", callbackDiagnostics.lastFailure, error)
+                    }
                 }
                 synchronized(statsLock) {
                     completed++
@@ -689,18 +1022,38 @@ class MainActivity : ComponentActivity() {
         frames.clear()
         sessionStart = SystemClock.elapsedRealtimeNanos(); frozenDurationNs = 0
         frozenProcessed = 0; stopRequestedElapsedNs = 0
-        synchronized(statsLock) { startProcessed = processed }
-            active = true;directionSpinner.isEnabled=false
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        synchronized(statsLock) {
+            received=0;processed=0;completed=0;appDrops=0;startProcessed=0
+            sensorIntervals.clear();callbackIntervals.clear();sensorAnalyzerDelays.clear();temporalGaps.clear()
+            captureResults=0;captureCorrelated=0;captureFrameHoles=0;ringLockWaitNs=0;longGapCount=0
+            previousCopyNs=0;previousProxyHoldNs=0;lastAnalyzerCaptureFrame=-1
+            prevSensor=0;prevCallback=0
+        }
+            active = true;sessionState=SessionLifecycleState.RUNNING;directionSpinner.isEnabled=false
+            showScreen(AppScreen.DETECTION)
+            requestedOrientation=android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED
+            motionOverlay.interactionEnabled=false
+            mode.isEnabled=false;resolution.isEnabled=false;fps.isEnabled=false;duration.isEnabled=false;bufferType.isEnabled=false;memory.isEnabled=false;photoProfile.isEnabled=false
+            setTreeEnabled(motionControls,false)
+        requestedOrientation=android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        motionOverlay.interactionEnabled=false
+        setTreeEnabled(motionControls,false)
+        setForegroundKeepScreenOn(true)
         try {
+            val sharedViewPort=preview.viewPort
+            if(sessionMode==5 && sharedViewPort==null) error("ViewPort PreviewView non disponibile; attendi che la preview sia pronta.")
+            viewPortDescription=sharedViewPort?.toString() ?: "unavailable"
             val group=androidx.camera.core.UseCaseGroup.Builder().addUseCase(p).addUseCase(analyzer)
-            preview.viewPort?.let { group.setViewPort(it) }
+            sharedViewPort?.let { group.setViewPort(it) }
             val camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group.build())
+            camera.cameraInfo.cameraState.observe(this) { cameraState -> recordCameraTransition("Capture CameraState=${cameraState.type} error=${cameraState.error?.code ?: "none"}") }
             val c2 = Camera2CameraInfo.from(camera.cameraInfo)
+            cameraSensorOrientation=c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_ORIENTATION)
             val chars = c2.getCameraCharacteristic(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
             fpsRanges = chars?.joinToString() ?: "non esposti"
             timestampSource = when (c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)) { CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME -> "REALTIME (boottime)"; CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN -> "UNKNOWN"; else -> "non dichiarato" }
             sourceRealtime = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
+            preview.post { refreshPreviewOutputTransform();geometryCheckpoint("AFTER_START_BIND") }
             render()
             preview.post {
                 analyzer.resolutionInfo?.resolution?.let {
@@ -711,7 +1064,36 @@ class MainActivity : ComponentActivity() {
                 }
                 render()
             }
-        } catch (e: Exception) { active = false;directionSpinner.isEnabled=true;window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON); status("Avvio CameraX fallito: ${e.message}") }
+        } catch (e: Exception) {
+            active = false;sessionState=SessionLifecycleState.ERROR;sessionLifecycle.fail(sessionGeneration);directionSpinner.isEnabled=true;motionOverlay.interactionEnabled=true
+            requestedOrientation=android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+            mode.isEnabled=true;resolution.isEnabled=true;fps.isEnabled=true;duration.isEnabled=true;bufferType.isEnabled=true;memory.isEnabled=true;photoProfile.isEnabled=true
+            setTreeEnabled(motionControls,true)
+            status("Avvio CameraX fallito: ${e.message}")
+        }
+    }
+    private fun setTreeEnabled(view:View,enabled:Boolean) {
+        view.isEnabled=enabled
+        if(view is android.view.ViewGroup) for(i in 0 until view.childCount) setTreeEnabled(view.getChildAt(i),enabled)
+    }
+    private fun closeLateAnalyzerProxy(proxy:ImageProxy,diagnostics:AnalyzerSessionDiagnostics,stale:Boolean) {
+        synchronized(diagnostics) {
+            if(!diagnostics.frozen) {
+                if(stale) diagnostics.staleCallbacks.incrementAndGet() else diagnostics.callbacksAfterStop.incrementAndGet()
+            }
+        }
+        try {
+            proxy.close()
+            synchronized(diagnostics) { if(!diagnostics.frozen) diagnostics.lateProxiesClosed.incrementAndGet() }
+        } catch(error:Throwable) {
+            synchronized(diagnostics) {
+                if(!diagnostics.frozen) {
+                    diagnostics.dropReasons["proxy_close"]?.incrementAndGet()
+                    diagnostics.lastFailure="stage=proxy_close-late ${error.javaClass.simpleName}: ${error.message ?: "no message"}"
+                }
+            }
+            android.util.Log.e("GranVolpeAnalyzer","late ImageProxy close failed",error)
+        }
     }
     private fun addInterval(q: ArrayDeque<Long>, v: Long) { q.addLast(v); while (q.size > 20000) q.removeFirst() }
     private fun noteCaptureCorrelation(frameNumber: Long) {
@@ -722,30 +1104,80 @@ class MainActivity : ComponentActivity() {
     private fun modeName(index: Int) = when (index) { 0 -> "A"; 1 -> "B"; 2 -> "C"; 3 -> "D"; 4 -> "E"; 5 -> "F"; else -> "?" }
     private fun stopCapture(afterDrain: () -> Unit = {}) {
         if (!active) { afterDrain(); return }
+        if (sessionState == SessionLifecycleState.STOPPING || !sessionLifecycle.requestStop(sessionGeneration)) return
         if(mode.selectedItemPosition==5) autoDetecting=false
         active = false
+        sessionState = SessionLifecycleState.STOPPING
         stopRequestedElapsedNs = SystemClock.elapsedRealtimeNanos()
         directionSpinner.isEnabled=true
         stopping = true
-        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        val finalized = AtomicBoolean(false)
+        val stopGeneration = activeSessionId
+        val stopToken=sessionGeneration
+        val finalize = { timedOut:Boolean ->
+            if (finalized.compareAndSet(false,true) && sessionLifecycle.finishStop(stopToken)) {
+                synchronized(eventLock) {
+                    events.filter { it.sessionId==stopGeneration }.forEach { event ->
+                        event.requests.filter { it.status==PhotoRequestStatus.WAITING || it.status==PhotoRequestStatus.LEASED }
+                            .forEach { request ->
+                                request.status=PhotoRequestStatus.FAILED
+                                request.reason=if(timedOut) PhotoFailureReason.ACQUISITION_STOPPED else PhotoFailureReason.TIMEOUT
+                                event.missing++
+                                missingImages.incrementAndGet()
+                            }
+                    }
+                }
+                if (timedOut) {
+                    cameraProvider?.unbindAll()
+                    acquisitionUnbound=true
+                }
+                runOnUiThread {
+                    frozenDurationNs = (stopRequestedElapsedNs - sessionStart).coerceAtLeast(0L)
+                    synchronized(statsLock) { prevSensor = 0; prevCallback = 0 }
+                    if (mode.selectedItemPosition==5) {
+                        sessionState=SessionLifecycleState.COMPLETED
+                    } else sessionState=SessionLifecycleState.IDLE
+                    if(sessionMode==5) {
+                        synchronized(analyzerSessionDiagnostics) { analyzerSessionDiagnostics.frozen=true }
+                        finalSessionSnapshot=freezeSessionSnapshot()
+                        frozenProcessed=(finalSessionSnapshot?.diagnostics?.processed?.minus(startProcessed) ?: 0L).coerceAtLeast(0L)
+                        render()
+                        finalSessionSnapshot=finalSessionSnapshot?.copy(summary=panel.text?.toString().orEmpty())
+                    }
+                    afterDrain()
+                    stopping = false
+                    forceCloseAction=null
+                    stopButton.text=if(sessionMode==5) "STOP" else "Arresta"
+                    requestedOrientation=android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                    motionOverlay.interactionEnabled=true
+                    mode.isEnabled=true;resolution.isEnabled=true;fps.isEnabled=true;duration.isEnabled=true;bufferType.isEnabled=true;memory.isEnabled=true;photoProfile.isEnabled=true
+                    setTreeEnabled(motionControls,true)
+                    if(sessionMode==5) { configureFinishLineButton.isEnabled=true;confirmFinishLineButton.isEnabled=false;bindPreviewOnly() }
+                    if (timedOut) operatorStatus.text="Chiusura forzata · risultati congelati · richieste foto pendenti segnate come mancanti"
+                    render()
+                    if (sessionMode==5) showResultsScreenIfAvailable()
+                }
+            }
+        }
+        forceCloseAction={ finalize(true) }
         val finishStop = {
             cameraProvider?.unbindAll()
             acquisitionUnbound=true
             cameraExecutor.execute {
-                runOnUiThread {
-                    frozenDurationNs = (stopRequestedElapsedNs - sessionStart).coerceAtLeast(0L)
-                    frozenProcessed = synchronized(statsLock) { (processed-startProcessed).coerceAtLeast(0L) }
-                    synchronized(statsLock) { prevSensor = 0; prevCallback = 0 }
-                    afterDrain()
-                    stopping = false
-                    if(mode.selectedItemPosition==5) { configureFinishLineButton.isEnabled=true;confirmFinishLineButton.isEnabled=false;bindPreviewOnly() }
-                    render()
-                }
+                try { jpegExecutor.execute(PrioritizedJpegTask(Int.MAX_VALUE,Long.MAX_VALUE,SystemClock.elapsedRealtimeNanos(),{ finalize(false) },{},{})) }
+                catch(_:java.util.concurrent.RejectedExecutionException) { finalize(false) }
             }
         }
         if(mode.selectedItemPosition==5) {
             operatorStatus.text="Chiusura acquisizione · attendo foto successive"
-            val graceMs=(activePhotoOffsets.maxOrNull()?.coerceAtLeast(0)?:0)+100L
+            stopButton.text="CHIUSURA FORZATA"
+            android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                if (!finalized.get()) {
+                    operatorStatus.text="Timeout arresto · chiusura forzata controllata"
+                    finalize(true)
+                }
+            },StopDrainPolicy.WATCHDOG_MS)
+            val graceMs=StopDrainPolicy.normalDrainMillis(activePhotoOffsets.maxOrNull()?:0)
             photoScheduler.schedule(finishStop,graceMs,TimeUnit.MILLISECONDS)
         } else finishStop()
     }
@@ -762,6 +1194,7 @@ class MainActivity : ComponentActivity() {
         frames.clear()
         synchronized(jpegResults) { jpegResults.clear() }
         synchronized(stressResults) { stressResults.clear() }
+        finalSessionSnapshot=null
         render()
     }
 
@@ -775,8 +1208,54 @@ class MainActivity : ComponentActivity() {
         val sensor: Percentiles?, val callback: Percentiles?, val delay: Percentiles?,
         val received: Long, val processed: Long, val completed: Long, val drops: Long,
         val captureResults: Long, val correlated: Long, val frameHoles: Long, val ringWaitNs: Long,
-        val longGapCount: Long, val gaps: List<TemporalGap>
+        val longGapCount: Long, val gaps: List<TemporalGap>, val analyzerDropReasons: Map<String,Long>,
+        val detectorCalls:Long,val detectorReturns:Long,val ringFramesInserted:Long,val proxiesClosed:Long,
+        val lateProxiesClosed:Long,val staleAnalyzerCallbacks:Long,val callbacksAfterStop:Long,val lastAnalyzerFailure:String
     )
+    private data class FrozenPhotoRequest(val offsetMs:Int,val requestedTimestampNs:Long,val selectedTimestampNs:Long?,val frameId:Long?,
+        val effectiveOffsetMs:Double?,val errorMs:Double?,val status:PhotoRequestStatus,val reason:PhotoFailureReason?,val jpegNs:Long?,val reused:Boolean)
+    private data class FrozenSessionEvent(val sequence:Long,val source:MotionEvent,val photos:List<StoredPhoto>,val requests:List<FrozenPhotoRequest>)
+    private data class FrozenSessionSnapshot(
+        val sessionId:String,val startedUtcMs:Long,val durationNs:Long,val diagnostics:DiagnosticsSnapshot,
+        val config:MotionConfig,val geometrySamples:List<String>,val mode:Int,
+        val trackCount:Long,val reassociations:Long,val validCrossings:Long,val reverseCrossings:Long,
+        val outsideSegmentCrossings:Long,val directionFilteredCrossings:Long,val insufficientEvidence:Long,
+        val events:List<FrozenSessionEvent>,val jpegRequests:Long,val jpegObtained:Long,val jpegMissing:Long,
+        val photoProfile:String,val photoOffsets:List<Int>,val requestedResolution:String,val analysisSize:String,val previewSize:String,
+        val requestedFps:String,val appliedFps:String,val observedFps:String,val rotation:Int,val crop:NormalizedCrop,
+        val targetRotation:Int,val sensorOrientation:Int?,
+        val cameraPosition:CameraPositionMode,val bufferDurationMs:Long,val bufferMaxBytes:Long,val bufferColor:Boolean,
+        val timestampSource:String,val detectionProfile:String,val summary:String=""
+    )
+
+    private fun freezeSessionSnapshot():FrozenSessionSnapshot {
+        val diagnostic=synchronized(statsLock) {
+            val analyzerDiagnostics=analyzerSessionDiagnostics
+            DiagnosticsSnapshot(stats(sensorIntervals),stats(callbackIntervals),stats(sensorAnalyzerDelays),
+                received,processed,completed,appDrops,captureResults,captureCorrelated,captureFrameHoles,
+                ringLockWaitNs,longGapCount,ImmutableSnapshot.list(temporalGaps),
+                analyzerDiagnostics.dropReasons.mapValues { it.value.get() },analyzerDiagnostics.detectorCalls.get(),analyzerDiagnostics.detectorReturns.get(),
+                analyzerDiagnostics.ringFramesInserted.get(),analyzerDiagnostics.proxiesClosed.get(),analyzerDiagnostics.lateProxiesClosed.get(),analyzerDiagnostics.staleCallbacks.get(),
+                analyzerDiagnostics.callbacksAfterStop.get(),analyzerDiagnostics.lastFailure)
+        }
+        val eventSnapshot=synchronized(eventLock) { ImmutableSnapshot.list(events.filter { it.sessionId==activeSessionId }.map { e ->
+            val source=e.source.copy(trackIds=ImmutableSnapshot.list(e.source.trackIds))
+            val photos=ImmutableSnapshot.list(e.photos.map { p -> p.copy(diagnostic=p.diagnostic?.let { d ->
+                d.copy(regions=ImmutableSnapshot.list(d.regions.map { it.copy(trajectory=ImmutableSnapshot.list(it.trajectory)) }),events=ImmutableSnapshot.list(d.events.map { it.copy(trackIds=ImmutableSnapshot.list(it.trackIds)) }))
+            }) })
+            val requests=ImmutableSnapshot.list(e.requests.map { r -> FrozenPhotoRequest(r.offsetMs,r.requestedTimestampNs,r.selectedTimestampNs,r.frameId,r.effectiveOffsetMs,r.errorMs,r.status,r.reason,r.jpegNs,r.reused) })
+            FrozenSessionEvent(e.sequence,source,photos,requests)
+        }) }
+        return FrozenSessionSnapshot(activeSessionId,sessionStartedUtcMs,frozenDurationNs,diagnostic,
+            sessionMotionConfig ?: detector.config,ImmutableSnapshot.list(sessionGeometrySamples.toList().sorted()),sessionMode,
+            detector.totalTracksCreated,detector.totalReassociations,detector.validCrossings,detector.reverseCrossings,
+            detector.outsideSegmentCrossings,detector.discardedCrossings,detector.insufficientEvidenceCrossings,
+            eventSnapshot,imageRequests.get(),imagesObtained.get(),missingImages.get(),
+            photoProfile.selectedItemPosition.let { if(it<PhotoProfile.entries.size) PhotoProfile.entries[it].name else "PERSONALIZZATO" },ImmutableSnapshot.list(activePhotoOffsets),
+            resolution.selectedItem?.toString().orEmpty(),actualSize,previewSize,requestedFps,appliedFps,observedFps,
+            lastObservedRotation,lastObservedCrop,cameraTargetRotation,cameraSensorOrientation,cameraPositionMode,sessionBufferDurationMs,sessionBufferMaxBytes,
+            bufferType.selectedItemPosition==1,timestampSource,detectionProfileSpinner.selectedItem?.toString().orEmpty())
+    }
 
     private fun extractSelected() {
         val requestAt = SystemClock.elapsedRealtimeNanos()
@@ -815,7 +1294,11 @@ class MainActivity : ComponentActivity() {
             jpegRejectedAccessory.incrementAndGet()
             request.lease.close()
             synchronized(jpegResults) { jpegResults.add("${request.label} #${request.id}: coda JPEG piena, richiesta rifiutata") }
-            render()
+                        val detailWasEnabled=detailedDiagnostics
+                        detailedDiagnostics=true
+                        render()
+                        finalSessionSnapshot=freezeSessionSnapshot().copy(summary=panel.text?.toString().orEmpty())
+                        detailedDiagnostics=detailWasEnabled
         }
     }
 
@@ -946,9 +1429,9 @@ class MainActivity : ComponentActivity() {
             val offsetMs=request.offsetMs
             imageRequests.incrementAndGet()
             if(!photoSlots.tryAcquire()) { if(offsetMs==0) jpegRejectedCenter.incrementAndGet() else jpegRejectedAccessory.incrementAndGet();markPhotoMissing(record,request,PhotoFailureReason.QUEUE_FULL); continue }
-            val waitNs=PhotoRequestPlanner.waitNs(request.requestedTimestampNs,currentSensorTimestampNs)
+            val waitNs=PhotoRequestPlanner.futureCompletionWaitNs(request.requestedTimestampNs,currentSensorTimestampNs)
             if(waitNs==0L) requestAutoPhoto(record,request)
-            else try { photoScheduler.schedule({ requestAutoPhoto(record,request) },waitNs+20_000_000L,TimeUnit.NANOSECONDS) }
+            else try { photoScheduler.schedule({ requestAutoPhoto(record,request) },waitNs,TimeUnit.NANOSECONDS) }
                 catch(_:java.util.concurrent.RejectedExecutionException) { photoSlots.release(); markPhotoMissing(record,request,PhotoFailureReason.ACQUISITION_STOPPED) }
         }
         runOnUiThread { operatorStatus.text="Evento #$sequence · ${record.kind} · ${record.direction}"; render() }
@@ -961,6 +1444,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestAutoPhoto(event: StoredMotionEvent, request: StoredPhotoRequest) {
+        if(event.sessionId!=activeSessionId || finalSessionSnapshot?.sessionId==event.sessionId || !sessionLifecycle.callbackMayCommit(sessionGeneration)) { photoSlots.release();return }
         val requestedAt=SystemClock.elapsedRealtimeNanos()
         val lease=synchronized(frames) { frames.leaseNearestWithin(request.requestedTimestampNs,PhotoCapturePolicy.DEFAULT_TOLERANCE_NS) }
         if(lease==null) {
@@ -997,6 +1481,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun saveAutoPhoto(task: AutoPhotoTask) {
+        if(task.event.sessionId!=activeSessionId || finalSessionSnapshot?.sessionId==task.event.sessionId || !sessionLifecycle.callbackMayCommit(sessionGeneration)) return
         val frame=task.lease.selected.frame
         val cached=encodedPhotos[frame.id]
         val reusedEncoding=cached!=null
@@ -1043,6 +1528,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun markPhotoMissing(event: StoredMotionEvent, request: StoredPhotoRequest, reason: PhotoFailureReason) {
+        if(event.sessionId!=activeSessionId || finalSessionSnapshot?.sessionId==event.sessionId || !sessionLifecycle.callbackMayCommit(sessionGeneration)) return
         synchronized(eventLock) {
             if(request.status != PhotoRequestStatus.FAILED) { event.missing++;if(request.offsetMs==0) centerPhotoFailed.incrementAndGet() else accessoryPhotoFailed.incrementAndGet() }
             request.status=PhotoRequestStatus.FAILED; request.reason=reason
@@ -1127,22 +1613,90 @@ class MainActivity : ComponentActivity() {
     }
     private fun diagnosticToJson(d:MotionFrameDiagnostic):org.json.JSONObject {
         val zone=org.json.JSONArray(listOf(d.zone.left,d.zone.top,d.zone.right,d.zone.bottom))
-        val regions=org.json.JSONArray(); d.regions.forEach { regions.put(org.json.JSONObject().put("id",it.temporaryId).put("left",it.left).put("top",it.top).put("right",it.right).put("bottom",it.bottom).put("intensity",it.intensity).put("area",it.areaPercent).put("state",it.state.name).put("referenceX",it.referenceX).put("referenceY",it.referenceY).put("referenceKind",it.referenceKind.name).put("touchesRoiEdge",it.touchesRoiEdge).put("touchesFrameEdge",it.touchesFrameEdge).put("touchesCropEdge",it.touchesCropEdge)) }
+        val regions=org.json.JSONArray(); d.regions.forEach { region ->
+            val trajectory=org.json.JSONArray();region.trajectory.forEach { trajectory.put(org.json.JSONArray(listOf(it.x,it.y))) }
+            regions.put(org.json.JSONObject().put("id",region.temporaryId).put("left",region.left).put("top",region.top).put("right",region.right).put("bottom",region.bottom)
+                .put("intensity",region.intensity).put("area",region.areaPercent).put("state",region.state.name).put("referenceX",region.referenceX).put("referenceY",region.referenceY)
+                .put("referenceKind",region.referenceKind.name).put("touchesRoiEdge",region.touchesRoiEdge).put("touchesFrameEdge",region.touchesFrameEdge).put("touchesCropEdge",region.touchesCropEdge)
+                .put("previousReferenceX",region.previousReferenceX).put("previousReferenceY",region.previousReferenceY).put("velocityX",region.velocityX).put("velocityY",region.velocityY)
+                .put("stableSide",region.stableSide).put("trajectory",trajectory))
+        }
         val events=org.json.JSONArray(); d.events.forEach { events.put(org.json.JSONObject().put("id",it.id).put("timestamp",it.eventTimestampNs).put("firstFrameTimestampNs",it.firstFrameTimestampNs).put("secondFrameTimestampNs",it.secondFrameTimestampNs).put("direction",it.direction.name).put("x",it.crossingX).put("y",it.crossingY).put("classification",it.classification.name).put("classificationReason",it.classificationReason).put("trackIds",org.json.JSONArray(it.trackIds)).put("trackState",it.trackState.name).put("reassociated",it.reassociated).put("crossedValidWay",it.crossedValidWay).put("referenceKind",it.referenceKind.name).put("previousSide",it.previousSide).put("nextSide",it.nextSide).put("distanceBefore",it.distanceBefore).put("distanceAfter",it.distanceAfter).put("uncertaintyReason",it.uncertaintyReason ?: org.json.JSONObject.NULL)) }
         val line=org.json.JSONArray(listOf(d.finishLine.a.x,d.finishLine.a.y,d.finishLine.b.x,d.finishLine.b.y,d.finishLine.validSide))
         val crop=org.json.JSONArray(listOf(d.crop.left,d.crop.top,d.crop.right,d.crop.bottom))
-        return org.json.JSONObject().put("zone",zone).put("lineAxis",d.lineAxis.name).put("linePosition",d.linePosition).put("finishLine",line).put("crossingMode",d.crossingMode.name).put("crop",crop).put("regions",regions).put("events",events)
-            .put("imageWidth",d.imageWidth).put("imageHeight",d.imageHeight).put("rotation",d.rotation).put("previewWidth",d.previewWidth).put("previewHeight",d.previewHeight).put("sensorTimestampNs",d.sensorTimestampNs)
+        val affine=d.cameraXTransform?.let { org.json.JSONArray(listOf(it.scaleX,it.skewX,it.translateX,it.skewY,it.scaleY,it.translateY)) } ?: org.json.JSONObject.NULL
+        return org.json.JSONObject().put("zone",zone).put("lineAxis",d.lineAxis.name).put("linePosition",d.linePosition).put("finishLine",line).put("crossingMode",d.crossingMode.name).put("crop",crop).put("cameraXTransform",affine).put("geometry",geometryDiagnostic(d)).put("regions",regions).put("events",events)
+            .put("imageWidth",d.imageWidth).put("imageHeight",d.imageHeight).put("rotation",d.rotation).put("previewWidth",d.previewWidth).put("previewHeight",d.previewHeight).put("sensorTimestampNs",d.sensorTimestampNs).put("frameId",d.frameId)
+    }
+    /** Machine-readable contract: preview-normalized <-> native ImageProxy-buffer-normalized. */
+    private fun geometryDiagnostic(d:MotionFrameDiagnostic):org.json.JSONObject {
+        val direct=d.cameraXTransform ?: return org.json.JSONObject().put("available",false).put("reason","CameraX OutputTransform non disponibile")
+        val det=direct.scaleX*direct.scaleY-direct.skewX*direct.skewY
+        val inverse=if(kotlin.math.abs(det)>1e-8f) AffineCoordinateTransform(
+            direct.scaleY/det,-direct.skewX/det,(direct.skewX*direct.translateY-direct.scaleY*direct.translateX)/det,
+            -direct.skewY/det,direct.scaleX/det,(direct.skewY*direct.translateX-direct.scaleX*direct.translateY)/det
+        ) else null
+        fun point(x:Float,y:Float)=org.json.JSONArray(listOf(x,y))
+        fun mapped(m:AffineCoordinateTransform,x:Float,y:Float)=point(m.scaleX*x+m.skewX*y+m.translateX,m.skewY*x+m.scaleY*y+m.translateY)
+        fun corners(l:Float,t:Float,r:Float,b:Float)=listOf(point(l,t),point(r,t),point(l,b),point(r,b))
+        val previewCorners=corners(0f,0f,1f,1f)
+        val roiCorners=corners(d.zone.left,d.zone.top,d.zone.right,d.zone.bottom)
+        val toAnalysis=org.json.JSONArray();for(p in previewCorners) toAnalysis.put(mapped(direct,p.getDouble(0).toFloat(),p.getDouble(1).toFloat()))
+        val roiAnalysis=org.json.JSONArray();for(p in roiCorners) roiAnalysis.put(mapped(direct,p.getDouble(0).toFloat(),p.getDouble(1).toFloat()))
+        val lineSpaces=org.json.JSONObject().put("preview",org.json.JSONArray(listOf(point(d.finishLine.a.x,d.finishLine.a.y),point(d.finishLine.b.x,d.finishLine.b.y))))
+            .put("analysisNative",org.json.JSONArray(listOf(mapped(direct,d.finishLine.a.x,d.finishLine.a.y),mapped(direct,d.finishLine.b.x,d.finishLine.b.y))))
+        fun nativeToJpeg(p:org.json.JSONArray):org.json.JSONArray {
+            val x=p.getDouble(0);val y=p.getDouble(1)
+            return when(((d.rotation%360)+360)%360) { 90->point((1-y).toFloat(),x.toFloat());180->point((1-x).toFloat(),(1-y).toFloat());270->point(y.toFloat(),(1-x).toFloat());else->point(x.toFloat(),y.toFloat()) }
+        }
+        val lineAnalysis=lineSpaces.getJSONArray("analysisNative")
+        lineSpaces.put("orientedJpeg",org.json.JSONArray(listOf(nativeToJpeg(lineAnalysis.getJSONArray(0)),nativeToJpeg(lineAnalysis.getJSONArray(1)))))
+        val inverseJson=inverse?.let { org.json.JSONArray(listOf(it.scaleX,it.skewX,it.translateX,it.skewY,it.scaleY,it.translateY)) } ?: org.json.JSONObject.NULL
+        var maxRoundTrip=0.0
+        if(inverse!=null) for(iy in 0..20) for(ix in 0..20) {
+            val x=ix/20f;val y=iy/20f;val q=mapped(direct,x,y);val back=mapped(inverse,q.getDouble(0).toFloat(),q.getDouble(1).toFloat())
+            maxRoundTrip=maxOf(maxRoundTrip,kotlin.math.hypot((back.getDouble(0)-x).toDouble(),(back.getDouble(1)-y).toDouble()))
+        }
+        val nativeCorners=corners(0f,0f,1f,1f);val reachable=org.json.JSONArray()
+        if(inverse!=null) for(p in nativeCorners) reachable.put(mapped(inverse,p.getDouble(0).toFloat(),p.getDouble(1).toFloat()))
+        val orientedWidth=if(d.rotation%180==0) d.imageWidth else d.imageHeight
+        val orientedHeight=if(d.rotation%180==0) d.imageHeight else d.imageWidth
+        return org.json.JSONObject().put("available",true)
+            .put("coordinateContract","normalized PreviewView -> normalized unrotated ImageProxy buffer; origin top-left")
+            .put("nativeImageProxy",org.json.JSONObject().put("width",d.imageWidth).put("height",d.imageHeight))
+            .put("orientedImage",org.json.JSONObject().put("width",orientedWidth).put("height",orientedHeight))
+            .put("preview",org.json.JSONObject().put("width",d.previewWidth).put("height",d.previewHeight))
+            .put("cropRectNormalized",cropArray(d.crop,d.imageWidth,d.imageHeight))
+            .put("rotationDegrees",d.rotation)
+            .put("matrixDomains",org.json.JSONObject().put("direct","preview normalized -> native ImageProxy normalized").put("inverse","native ImageProxy normalized -> preview normalized"))
+            .put("direct",org.json.JSONArray(listOf(direct.scaleX,direct.skewX,direct.translateX,direct.skewY,direct.scaleY,direct.translateY)))
+            .put("inverse",inverseJson).put("previewCornersInAnalysis",toAnalysis).put("roiCornersPreview",org.json.JSONArray(roiCorners)).put("roiCornersInAnalysis",roiAnalysis)
+            .put("finishLine",lineSpaces).put("reachablePreviewCornersFromAnalysis",reachable)
+            .put("reachablePreviewBounds",if(reachable.length()>0) boundsJson(reachable) else org.json.JSONObject.NULL)
+            .put("maxPreviewRoundTripErrorNormalized",maxRoundTrip).put("clipping","Detector coordinates are clipped to native buffer bounds when converted to pixel indices")
+    }
+    private fun cropArray(crop:NormalizedCrop,width:Int,height:Int)=org.json.JSONObject()
+        .put("left",crop.left).put("top",crop.top).put("right",crop.right).put("bottom",crop.bottom)
+        .put("leftPx",crop.left*width).put("topPx",crop.top*height).put("rightPx",crop.right*width).put("bottomPx",crop.bottom*height)
+    private fun boundsJson(points:org.json.JSONArray):org.json.JSONObject {
+        val xs=(0 until points.length()).map { points.getJSONArray(it).getDouble(0) };val ys=(0 until points.length()).map { points.getJSONArray(it).getDouble(1) }
+        return org.json.JSONObject().put("left",xs.minOrNull()).put("top",ys.minOrNull()).put("right",xs.maxOrNull()).put("bottom",ys.maxOrNull())
     }
     private fun readDiagnostic(o:org.json.JSONObject):MotionFrameDiagnostic {
         val z=o.getJSONArray("zone"); val zone=NormalizedZone(z.getDouble(0).toFloat(),z.getDouble(1).toFloat(),z.getDouble(2).toFloat(),z.getDouble(3).toFloat())
         val regionsJson=o.getJSONArray("regions"); val regions=ArrayList<MotionRegion>()
-        for(i in 0 until regionsJson.length()) { val r=regionsJson.getJSONObject(i); regions.add(MotionRegion(r.getLong("id"),r.getDouble("left").toFloat(),r.getDouble("top").toFloat(),r.getDouble("right").toFloat(),r.getDouble("bottom").toFloat(),r.getDouble("intensity"),r.getDouble("area"),runCatching { TrackState.valueOf(r.optString("state")) }.getOrDefault(TrackState.TRACKING),r.optDouble("referenceX",(r.getDouble("left")+r.getDouble("right"))/2).toFloat(),r.optDouble("referenceY",r.getDouble("bottom")).toFloat(),runCatching { ReferencePointKind.valueOf(r.optString("referenceKind")) }.getOrDefault(ReferencePointKind.CENTROID_FALLBACK),r.optBoolean("touchesRoiEdge"),r.optBoolean("touchesFrameEdge"),r.optBoolean("touchesCropEdge"))) }
+        for(i in 0 until regionsJson.length()) {
+            val r=regionsJson.getJSONObject(i);val trajectoryJson=r.optJSONArray("trajectory")?:org.json.JSONArray()
+            val trajectory=(0 until trajectoryJson.length()).mapNotNull { j -> runCatching { val p=trajectoryJson.getJSONArray(j);NormalizedPoint(p.getDouble(0).toFloat(),p.getDouble(1).toFloat()) }.getOrNull() }
+            regions.add(MotionRegion(r.getLong("id"),r.getDouble("left").toFloat(),r.getDouble("top").toFloat(),r.getDouble("right").toFloat(),r.getDouble("bottom").toFloat(),r.getDouble("intensity"),r.getDouble("area"),runCatching { TrackState.valueOf(r.optString("state")) }.getOrDefault(TrackState.TRACKING),r.optDouble("referenceX",(r.getDouble("left")+r.getDouble("right"))/2).toFloat(),r.optDouble("referenceY",r.getDouble("bottom")).toFloat(),runCatching { ReferencePointKind.valueOf(r.optString("referenceKind")) }.getOrDefault(ReferencePointKind.CENTROID_FALLBACK),r.optBoolean("touchesRoiEdge"),r.optBoolean("touchesFrameEdge"),r.optBoolean("touchesCropEdge"),r.optDouble("previousReferenceX",r.optDouble("referenceX",.5)).toFloat(),r.optDouble("previousReferenceY",r.optDouble("referenceY",.5)).toFloat(),r.optDouble("velocityX").toFloat(),r.optDouble("velocityY").toFloat(),r.optInt("stableSide"),trajectory))
+        }
         val eventsJson=o.getJSONArray("events"); val eventList=ArrayList<MotionEvent>()
         for(i in 0 until eventsJson.length()) { val e=eventsJson.getJSONObject(i); val classification=MotionClassification.valueOf(e.getString("classification"));val ids=e.optJSONArray("trackIds")?:org.json.JSONArray();eventList.add(MotionEvent(e.getLong("id"),e.getLong("timestamp"),e.optLong("firstFrameTimestampNs",e.getLong("timestamp")),e.optLong("secondFrameTimestampNs",e.getLong("timestamp")),MotionDirection.valueOf(e.getString("direction")),0.0,regions.size,classification!=MotionClassification.SINGLE_PASS,classification,e.optString("classificationReason"),e.getDouble("x").toFloat(),e.getDouble("y").toFloat(),(0 until ids.length()).map { ids.getLong(it) },runCatching { TrackState.valueOf(e.optString("trackState")) }.getOrDefault(TrackState.CROSSED),e.optBoolean("reassociated"),e.optBoolean("crossedValidWay",true),runCatching { ReferencePointKind.valueOf(e.optString("referenceKind")) }.getOrDefault(ReferencePointKind.CENTROID_FALLBACK),e.optInt("previousSide"),e.optInt("nextSide"),e.optDouble("distanceBefore").toFloat(),e.optDouble("distanceAfter").toFloat(),uncertaintyReason=e.optString("uncertaintyReason").takeIf { it.isNotBlank() })) }
         val lj=o.optJSONArray("finishLine");val line=if(lj!=null && lj.length()>=5) FinishLine(NormalizedPoint(lj.getDouble(0).toFloat(),lj.getDouble(1).toFloat()),NormalizedPoint(lj.getDouble(2).toFloat(),lj.getDouble(3).toFloat()),lj.getInt(4)) else FinishLine.LATERAL
         val cj=o.optJSONArray("crop");val crop=if(cj!=null && cj.length()>=4) runCatching { NormalizedCrop(cj.getDouble(0).toFloat(),cj.getDouble(1).toFloat(),cj.getDouble(2).toFloat(),cj.getDouble(3).toFloat()) }.getOrDefault(NormalizedCrop.FULL) else NormalizedCrop.FULL
-        return MotionFrameDiagnostic(zone,MotionLineAxis.valueOf(o.getString("lineAxis")),o.getDouble("linePosition").toFloat(),regions,eventList,o.getInt("imageWidth"),o.getInt("imageHeight"),o.getInt("rotation"),o.getInt("previewWidth"),o.getInt("previewHeight"),o.getLong("sensorTimestampNs"),line,runCatching { CrossingMode.valueOf(o.optString("crossingMode")) }.getOrDefault(CrossingMode.BOTH_DIRECTIONS),crop)
+        val affineJson=o.optJSONArray("cameraXTransform")
+        val affine=if(affineJson!=null && affineJson.length()>=6) AffineCoordinateTransform(affineJson.getDouble(0).toFloat(),affineJson.getDouble(1).toFloat(),affineJson.getDouble(2).toFloat(),affineJson.getDouble(3).toFloat(),affineJson.getDouble(4).toFloat(),affineJson.getDouble(5).toFloat()) else null
+        return MotionFrameDiagnostic(zone,MotionLineAxis.valueOf(o.getString("lineAxis")),o.getDouble("linePosition").toFloat(),regions,eventList,o.getInt("imageWidth"),o.getInt("imageHeight"),o.getInt("rotation"),o.getInt("previewWidth"),o.getInt("previewHeight"),o.getLong("sensorTimestampNs"),line,runCatching { CrossingMode.valueOf(o.optString("crossingMode")) }.getOrDefault(CrossingMode.BOTH_DIRECTIONS),crop,o.optLong("frameId"),affine)
     }
 
     private fun showEventHistory() {
@@ -1171,6 +1725,7 @@ class MainActivity : ComponentActivity() {
     private fun showEventDetail(event: StoredMotionEvent) {
         if(event.photos.isEmpty()) { AlertDialog.Builder(this).setMessage("Evento #${event.sequence}: nessuna immagine disponibile; profilo=${event.photoProfile}; mancanti=${event.missing}\n"+event.requests.joinToString("\n") { "${it.offsetMs}ms: ${it.status} ${it.reason ?: ""}" }).setPositiveButton("OK",null).show(); return }
         var index=event.photos.indices.minByOrNull { kotlin.math.abs(event.photos[it].offsetMs) } ?: 0
+        var overlayChoice=0
         val root=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL; setPadding(dp(8),dp(8),dp(8),dp(8)) }
         val view=ImageView(this).apply { adjustViewBounds=true; scaleType=ImageView.ScaleType.FIT_CENTER }
         val overlay=PhotoDiagnosticOverlay(this).apply { visibility=View.GONE }
@@ -1181,14 +1736,20 @@ class MainActivity : ComponentActivity() {
         fun update() {
             val p=event.photos[index]; val bitmap=BitmapFactory.decodeFile(p.file.absolutePath); view.setImageBitmap(bitmap)
             overlay.bitmapWidth=bitmap?.width ?: 1; overlay.bitmapHeight=bitmap?.height ?: 1
-            overlay.data=p.diagnostic?.let(PhotoDiagnosticMapping::map); overlay.invalidate()
+            overlay.data=p.diagnostic?.let { PhotoDiagnosticMapping.map(it,event.source) }; overlay.invalidate()
             requestInfo.text=event.requests.joinToString("\n") { r -> "offset ${r.offsetMs}ms · richiesto=${r.requestedTimestampNs} · selezionato=${r.selectedTimestampNs ?: "n/d"} · errore=${r.errorMs?.let { "%.3f ms".format(it) } ?: "n/d"} · ${r.status}${r.reason?.let { " ($it)" } ?: ""}${if(r.reused) " · JPEG condiviso" else ""}" }
             info.text="ARRIVO ${event.arrivalRank}${if(event.orderUncertain) " · ORDINE INCERTO" else ""} · evento ${event.sequence} · foto ${index+1}/${event.photos.size} · profilo=${event.photoProfile}\ntSensore=${event.source.eventTimestampNs} tConferma=${event.confirmationTimestampNs} · ${if(sourceRealtime) "REALTIME" else "UNKNOWN/non UTC"}\ntracce=${event.source.trackIds} direzione=${event.direction} versoValido=${event.source.crossedValidWay} riassociata=${event.source.reassociated}\n${event.source.classification}: ${event.source.classificationReason} · riferimento=${event.source.referenceKind}\nframe=${p.frameId} tFotoSensore=${p.frameTimestampNs} tJPEGElapsed=${p.jpegCompletedElapsedNs} tipo=${p.purpose}\noffset richiesto=${p.offsetMs}ms effettivo=${"%.3f".format(p.effectiveOffsetMs)}ms errore=${"%.3f".format(p.errorMs)}ms JPEG=${formatMillis(p.jpegNs)}"
+            if(p.diagnostic==null) info.append("`nDiagnostica frame: non disponibile")
         }
         view.setOnTouchListener(ZoomTouchListener(view) { scale -> overlay.scaleX=scale;overlay.scaleY=scale })
         root.addView(imageFrame,LinearLayout.LayoutParams(-1,dp(360))); root.addView(info)
         root.addView(requestInfo)
-        root.addView(Button(this).apply { text="Mostra/nascondi overlay diagnostico"; setOnClickListener { overlay.visibility=if(overlay.visibility==View.VISIBLE) View.GONE else View.VISIBLE } })
+        root.addView(Button(this).apply {
+            val labels=listOf("Originale","Geometria","Tracce","Completa")
+            text="Overlay: ${labels[overlayChoice]}"
+            setOnClickListener { overlayChoice=(overlayChoice+1)%labels.size;text="Overlay: ${labels[overlayChoice]}";overlay.visibility=if(overlayChoice==0) View.GONE else View.VISIBLE;overlay.mode=when(overlayChoice){1->PhotoDiagnosticOverlay.Mode.GEOMETRIA;2->PhotoDiagnosticOverlay.Mode.TRACCE;else->PhotoDiagnosticOverlay.Mode.COMPLETA};overlay.invalidate() }
+        })
+        root.addView(Button(this).apply { text="Esporta foto annotata";setOnClickListener { exportAnnotatedPhoto(event,event.photos[index]) } })
         val nav=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL }
         nav.addView(Button(this).apply { text="‹"; setOnClickListener { index=(index-1+event.photos.size)%event.photos.size; update() } },LinearLayout.LayoutParams(0,dp(48),1f))
         nav.addView(Button(this).apply { text="›"; setOnClickListener { index=(index+1)%event.photos.size; update() } },LinearLayout.LayoutParams(0,dp(48),1f))
@@ -1197,6 +1758,33 @@ class MainActivity : ComponentActivity() {
         AlertDialog.Builder(this).setTitle(event.kind).setView(root).setPositiveButton("Chiudi",null).show()
     }
     private fun confirmClearTrials() { AlertDialog.Builder(this).setMessage("Cancellare immagini e storico delle prove locali?").setNegativeButton("Annulla",null).setPositiveButton("Cancella") { _,_ -> clearTrials() }.show() }
+    private fun exportAnnotatedPhoto(event:StoredMotionEvent,photo:StoredPhoto) {
+        val source=photo.diagnostic
+        if(source==null) { Toast.makeText(this,"Diagnostica frame non disponibile per questa foto",Toast.LENGTH_LONG).show();return }
+        val progress=exportProgress("Esportazione foto annotata")
+        val renderOverlay=PhotoDiagnosticOverlay(this).apply { data=PhotoDiagnosticMapping.map(source,event.source);mode=PhotoDiagnosticOverlay.Mode.COMPLETA }
+        val rendered=runCatching {
+            val original=BitmapFactory.decodeFile(photo.file.absolutePath) ?: error("JPEG originale non leggibile")
+            renderOverlay.bitmapWidth=original.width;renderOverlay.bitmapHeight=original.height
+            renderOverlay.measure(View.MeasureSpec.makeMeasureSpec(original.width,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(original.height,View.MeasureSpec.EXACTLY))
+            renderOverlay.layout(0,0,original.width,original.height)
+            Bitmap.createBitmap(original.width,original.height,Bitmap.Config.ARGB_8888).also { bitmap ->
+                val canvas=android.graphics.Canvas(bitmap);canvas.drawBitmap(original,0f,0f,null);renderOverlay.draw(canvas)
+            }.also { original.recycle() }
+        }
+        if(rendered.isFailure) { progress.dismiss();Toast.makeText(this,"Annotazione non riuscita: ${rendered.exceptionOrNull()?.message}",Toast.LENGTH_LONG).show();return }
+        val annotated=rendered.getOrThrow()
+        eventIoExecutor.execute {
+            val result=runCatching {
+                val values=ContentValues().apply { put(MediaStore.MediaColumns.DISPLAY_NAME,"GranVolpePlus_event_${event.sequence}_frame_${photo.frameId}_annotata.png");put(MediaStore.MediaColumns.MIME_TYPE,"image/png");put(MediaStore.MediaColumns.RELATIVE_PATH,"${android.os.Environment.DIRECTORY_DOWNLOADS}/GranVolpePlus");put(MediaStore.MediaColumns.IS_PENDING,1) }
+                val uri=contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI,values) ?: error("Impossibile creare file in Download")
+                try { contentResolver.openOutputStream(uri,"w")?.use { if(!annotated.compress(Bitmap.CompressFormat.PNG,100,it)) error("Compressione PNG fallita") } ?: error("Impossibile aprire il file");contentResolver.update(uri,ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING,0) },null,null);uri }
+                catch(error:Throwable) { contentResolver.delete(uri,null,null);throw error }
+            }
+            annotated.recycle()
+            runOnUiThread { progress.dismiss();result.onSuccess { Toast.makeText(this,"Foto annotata in Download/GranVolpePlus",Toast.LENGTH_LONG).show() }.onFailure { Toast.makeText(this,"Esportazione non riuscita: ${it.message}",Toast.LENGTH_LONG).show() } }
+        }
+    }
     private fun clearTrials() {
         if(active || photoSlots.inFlight()>0) { Toast.makeText(this,"Arresta la prova e attendi le immagini pendenti",Toast.LENGTH_LONG).show(); return }
         autoDetecting=false
@@ -1233,6 +1821,15 @@ class MainActivity : ComponentActivity() {
     private fun processMemory(): Debug.MemoryInfo = Debug.MemoryInfo().also { Debug.getMemoryInfo(it) }
     private fun stats(q: ArrayDeque<Long>) = SpikeStatistics.summarize(q.toList())
     private fun render() {
+        if(active) {
+            val now=SystemClock.elapsedRealtimeNanos()
+            val current=synchronized(statsLock) { Triple(received,processed,appDrops) }
+            val elapsed=(now-sessionStart).coerceAtLeast(0L)
+            val fpsNow=if(elapsed>0) current.second*1e9/elapsed else 0.0
+            panel.text="Acquisizione attiva · sessione=$activeSessionId · ricevuti=${current.first} elaborati=${current.second} scarti=${current.third} · durata=${formatMillis(elapsed)} · FPS=${formatFps(fpsNow)} · eventi=${confirmedEvents.get()+ambiguousEvents.get()+uncertainEvents.get()} · foto=${imagesObtained.get()}/${imageRequests.get()} pendenti=${photoSlots.inFlight()}"
+            operatorStatus.text="ATTIVO · arrivi ${confirmedEvents.get()+ambiguousEvents.get()+uncertainEvents.get()} · ${formatFps(fpsNow)} FPS · ${formatMillis(elapsed)}"
+            return
+        }
         if (mode.selectedItemPosition == 5 && !detailedDiagnostics) {
             val now=SystemClock.elapsedRealtimeNanos()
             if(cachedMotionStats==null || now-lastMotionStatsUpdateNs>=1_000_000_000L) {
@@ -1249,18 +1846,23 @@ class MainActivity : ComponentActivity() {
             return
         }
         val snapshot = synchronized(statsLock) {
+            val analyzerDiagnostics=analyzerSessionDiagnostics
             DiagnosticsSnapshot(stats(sensorIntervals), stats(callbackIntervals), stats(sensorAnalyzerDelays),
                 received, processed, completed, appDrops, captureResults, captureCorrelated, captureFrameHoles,
-                ringLockWaitNs, longGapCount, temporalGaps.toList())
+                ringLockWaitNs, longGapCount, temporalGaps.toList(),analyzerDiagnostics.dropReasons.mapValues { it.value.get() },
+                analyzerDiagnostics.detectorCalls.get(),analyzerDiagnostics.detectorReturns.get(),analyzerDiagnostics.ringFramesInserted.get(),analyzerDiagnostics.proxiesClosed.get(),
+                analyzerDiagnostics.lateProxiesClosed.get(),analyzerDiagnostics.staleCallbacks.get(),analyzerDiagnostics.callbacksAfterStop.get(),analyzerDiagnostics.lastFailure)
         }
         val s = snapshot.sensor; val c = snapshot.callback; val delay = snapshot.delay
         val elapsed = if (active) SystemClock.elapsedRealtimeNanos() - sessionStart else frozenDurationNs
         val activeSec = elapsed / 1e9; val text = buildString {
             append("Stato: ${if (active) "acquisizione" else "ferma"} | Preview: $previewSize | ImageAnalysis: $actualSize | richiesta: ${resolution.selectedItem}\n")
+            append("Lifecycle CameraX: ${cameraTransitions.toList().takeLast(12).joinToString(" | ")}\n")
             append("FPS richiesti: $requestedFps | impostazione: $appliedFps | osservato: $observedFps | range supportati: $fpsRanges | timestamp source: $timestampSource | offset richiesta in dominio sensore${if (sourceRealtime) " (clock confrontabile boottime)" else " (stimato dal callback; non confrontabile con UTC)"}\n")
             append("Sessione=$activeSessionId · avvioUTCms=$sessionStartedUtcMs\n")
-            val sessionProcessed=if(active) (snapshot.processed-startProcessed).coerceAtLeast(0L) else frozenProcessed
+            val sessionProcessed=(snapshot.processed-startProcessed).coerceAtLeast(0L)
             append("FPS osservati (callback): ${formatFps(if (activeSec > 0) sessionProcessed/activeSec else 0.0)} | ricevuti=${snapshot.received} completati=${snapshot.completed} elaborati=$sessionProcessed scarti=${snapshot.drops} pendenti=${snapshot.received-snapshot.completed} | durata=${formatMillis(elapsed)} | luminanza ROI=${if (lastLumaMean.isNaN()) "—" else "%.1f".format(lastLumaMean)}\n")
+            append("ImageAnalysis: detector=${snapshot.detectorReturns}/${snapshot.detectorCalls} ringInseriti=${snapshot.ringFramesInserted} proxyChiusiInSessione=${snapshot.proxiesClosed}/${snapshot.completed} proxyChiusiDopoSTOP=${snapshot.lateProxiesClosed} callbackSessioneObsoleta=${snapshot.staleAnalyzerCallbacks} callbackDopoSTOP=${snapshot.callbacksAfterStop} motiviScarto=${snapshot.analyzerDropReasons} ultimoErrore=${snapshot.lastAnalyzerFailure}\n")
             append("Sensore intervalli ms: ${s?.let { "media=${formatMillis(it.mean)} min=${formatMillis(it.min)} max=${formatMillis(it.max)} p50=${formatMillis(it.p50)} p95=${formatMillis(it.p95)} p99=${formatMillis(it.p99)}" } ?: "nessun dato"} | callback ms: ${c?.let { "media=${formatMillis(it.mean)} min=${formatMillis(it.min)} max=${formatMillis(it.max)} p50=${formatMillis(it.p50)} p95=${formatMillis(it.p95)} p99=${formatMillis(it.p99)}" } ?: "nessun dato"}\n")
             append("Ritardo sensore→analyzer: ${if (sourceRealtime) delay else "non calcolato: clock non confrontabili"}\n")
             val over50 = synchronized(statsLock) { sensorIntervals.count { it > 50_000_000 } }
@@ -1298,6 +1900,7 @@ class MainActivity : ComponentActivity() {
         }; panel.text = text
     }
     private fun copySummary() {
+        finalSessionSnapshot?.takeIf { !active }?.let { copyText("Native camera spike",it.summary);return }
         val previous=detailedDiagnostics
         detailedDiagnostics=true
         render()
@@ -1305,44 +1908,51 @@ class MainActivity : ComponentActivity() {
         detailedDiagnostics=previous
         panel.visibility=if(mode.selectedItemPosition==5 && !previous) View.GONE else View.VISIBLE
     }
-    private fun sessionExportJson():org.json.JSONObject {
-        val snapshot=synchronized(eventLock) { events.filter { it.sessionId==activeSessionId }.map { it.copy(photos=it.photos.toMutableList(),requests=it.requests.toMutableList()) } }
-        val savedDetail=detailedDiagnostics;detailedDiagnostics=true;render();val detailedReport=panel.text?.toString().orEmpty();detailedDiagnostics=savedDetail;if(!savedDetail)render()
-        val root=org.json.JSONObject().put("schemaVersion",1).put("sessionId",activeSessionId)
-            .put("sessionStartedUtcMs",sessionStartedUtcMs).put("exportedUtcMs",System.currentTimeMillis())
+    private fun sessionExportJson(snapshot:FrozenSessionSnapshot):org.json.JSONObject {
+        val config=snapshot.config
+        val motionSessionEvents=snapshot.events
+        val root=org.json.JSONObject().put("schemaVersion",2).put("sessionId",snapshot.sessionId)
+            .put("sessionStartedUtcMs",snapshot.startedUtcMs).put("exportedUtcMs",System.currentTimeMillis())
             .put("applicationId",packageName).put("versionName",packageManager.getPackageInfo(packageName,0).versionName)
-            .put("summary",detailedReport).put("events",org.json.JSONArray())
-        val line=detector.config.finishLine
+            .put("summary",snapshot.summary).put("events",org.json.JSONArray())
+        val line=config.finishLine
         root.put("configuration",org.json.JSONObject()
-            .put("requestedResolution",resolution.selectedItem?.toString()).put("effectiveAnalysisSize",actualSize).put("previewSize",previewSize)
-            .put("requestedFps",requestedFps).put("appliedFps",appliedFps).put("observedFps",observedFps)
-            .put("cameraPosition",cameraPositionMode.name).put("rotation",preview.display?.rotation ?: -1)
-            .put("crop",org.json.JSONArray(listOf(lastObservedCrop.left,lastObservedCrop.top,lastObservedCrop.right,lastObservedCrop.bottom)))
-            .put("roi",org.json.JSONArray(listOf(detector.config.zone.left,detector.config.zone.top,detector.config.zone.right,detector.config.zone.bottom)))
+            .put("requestedResolution",snapshot.requestedResolution).put("effectiveAnalysisSize",snapshot.analysisSize).put("previewSize",snapshot.previewSize)
+            .put("requestedFps",snapshot.requestedFps).put("appliedFps",snapshot.appliedFps).put("observedFps",snapshot.observedFps)
+            .put("cameraPosition",snapshot.cameraPosition.name).put("rotationDegrees",snapshot.rotation)
+            .put("targetRotation",snapshot.targetRotation).put("sensorOrientation",snapshot.sensorOrientation ?: org.json.JSONObject.NULL)
+            .put("coordinateTransformMode","CAMERAX_OUTPUT_TRANSFORM")
+            .put("crop",org.json.JSONArray(listOf(snapshot.crop.left,snapshot.crop.top,snapshot.crop.right,snapshot.crop.bottom)))
+            .put("roi",org.json.JSONArray(listOf(config.zone.left,config.zone.top,config.zone.right,config.zone.bottom)))
             .put("finishLineAB",org.json.JSONObject().put("A",org.json.JSONArray(listOf(line.a.x,line.a.y))).put("B",org.json.JSONArray(listOf(line.b.x,line.b.y))).put("validSide",line.validSide))
-            .put("crossingMode",crossingMode.name).put("detectionProfile",detectionProfileSpinner.selectedItem?.toString())
-            .put("photoProfile",photoProfile.selectedItemPosition.let { if(it<PhotoProfile.entries.size) PhotoProfile.entries[it].name else "PERSONALIZZATO" })
-            .put("photoOffsetsMs",org.json.JSONArray(activePhotoOffsets)).put("sensitivity",detector.config.sensitivity)
-            .put("minimumAreaPercent",detector.config.minimumAreaPercent).put("sampleStepPixels",detector.config.sampleStep)
-            .put("cellSizePixels",detector.config.cellSize).put("confirmationFrames",detector.config.confirmationFrames)
-            .put("lowerReferencePercent",detector.config.lowerReferencePercent).put("lineHysteresis",detector.config.lineHysteresis)
-            .put("bufferMemoryMiB",memory.text.toString().toIntOrNull() ?: 64).put("bufferDurationMs",duration.selectedItem.toString().substringBefore(' ').toIntOrNull() ?: 1000)
-            .put("bufferColor",bufferType.selectedItemPosition==1).put("timestampSource",timestampSource))
-        val motionSessionEvents=snapshot
-        root.put("statistics",org.json.JSONObject().put("receivedFrames",received).put("processedFrames",processed).put("completedFrames",completed)
-            .put("applicationDrops",appDrops).put("durationNs",if(active) SystemClock.elapsedRealtimeNanos()-sessionStart else frozenDurationNs)
-            .put("geometricValidCrossings",detector.validCrossings).put("geometricReverseCrossings",detector.reverseCrossings)
-            .put("outsideSegmentCrossings",detector.outsideSegmentCrossings).put("directionFilteredCrossings",detector.discardedCrossings)
-            .put("trackCount",detector.totalTracksCreated).put("reassociations",detector.totalReassociations)
+            .put("crossingMode",config.crossingMode.name).put("detectionProfile",snapshot.detectionProfile)
+            .put("photoProfile",snapshot.photoProfile)
+            .put("photoOffsetsMs",org.json.JSONArray(snapshot.photoOffsets)).put("sensitivity",config.sensitivity)
+            .put("minimumAreaPercent",config.minimumAreaPercent).put("sampleStepPixels",config.sampleStep)
+            .put("cellSizePixels",config.cellSize).put("confirmationFrames",config.confirmationFrames)
+            .put("lowerReferencePercent",config.lowerReferencePercent).put("lineHysteresis",config.lineHysteresis)
+            .put("bufferMemoryMiB",snapshot.bufferMaxBytes/1048576L).put("bufferDurationMs",snapshot.bufferDurationMs)
+            .put("bufferColor",snapshot.bufferColor).put("timestampSource",snapshot.timestampSource))
+        root.put("geometrySamples",org.json.JSONArray(snapshot.geometrySamples))
+        val d=snapshot.diagnostics
+        root.put("statistics",org.json.JSONObject().put("receivedFrames",d.received).put("processedFrames",d.processed).put("completedFrames",d.completed)
+            .put("applicationDrops",d.drops).put("durationNs",snapshot.durationNs)
+            .put("geometricValidCrossings",snapshot.validCrossings).put("geometricReverseCrossings",snapshot.reverseCrossings)
+            .put("outsideSegmentCrossings",snapshot.outsideSegmentCrossings).put("directionFilteredCrossings",snapshot.directionFilteredCrossings)
+            .put("trackCount",snapshot.trackCount).put("reassociations",snapshot.reassociations)
+            .put("captureResults",d.captureResults).put("captureCorrelated",d.correlated).put("captureFrameHoles",d.frameHoles)
+            .put("sensorP50Ns",d.sensor?.p50 ?: org.json.JSONObject.NULL).put("sensorP95Ns",d.sensor?.p95 ?: org.json.JSONObject.NULL)
+            .put("callbackP50Ns",d.callback?.p50 ?: org.json.JSONObject.NULL).put("callbackP95Ns",d.callback?.p95 ?: org.json.JSONObject.NULL)
+            .put("jpegQueueMax",maxJpegDepth.get()).put("jpegRejectedCenter",jpegRejectedCenter.get()).put("jpegRejectedAccessory",jpegRejectedAccessory.get())
+            .put("jpegMeanQueueWaitNs",if(jpegWaitSamples.get()>0) jpegWaitTotalNs.get()/jpegWaitSamples.get() else 0L).put("jpegMaxQueueWaitNs",jpegWaitMaxNs.get())
             .put("singlePassEvents",motionSessionEvents.count { it.source.classification==MotionClassification.SINGLE_PASS })
             .put("possibleGroups",motionSessionEvents.count { it.source.classification==MotionClassification.POSSIBLE_GROUP })
             .put("eventsForReview",motionSessionEvents.count { it.source.classification==MotionClassification.UNCERTAIN })
             .put("jpegRequests",imageRequests.get()).put("jpegObtained",imagesObtained.get()).put("jpegMissing",missingImages.get())
-            .put("jpegQueueMax",maxJpegDepth.get()).put("jpegRejectedCenter",jpegRejectedCenter.get()).put("jpegRejectedAccessory",jpegRejectedAccessory.get())
-            .put("jpegMeanQueueWaitNs",if(jpegWaitSamples.get()>0) jpegWaitTotalNs.get()/jpegWaitSamples.get() else 0L).put("jpegMaxQueueWaitNs",jpegWaitMaxNs.get()))
+            )
         val array=root.getJSONArray("events")
-        snapshot.forEach { e ->
-            val photos=org.json.JSONArray();e.photos.forEach { p -> photos.put(org.json.JSONObject().put("offsetMs",p.offsetMs).put("frameId",p.frameId).put("frameTimestampNs",p.frameTimestampNs).put("requestedTimestampNs",p.requestedTimestampNs).put("effectiveOffsetMs",p.effectiveOffsetMs).put("errorMs",p.errorMs).put("jpegNs",p.jpegNs).put("file",p.file.name).put("jpegCompletedElapsedNs",p.jpegCompletedElapsedNs)) }
+        motionSessionEvents.forEach { e ->
+            val photos=org.json.JSONArray();e.photos.forEach { p -> photos.put(org.json.JSONObject().put("offsetMs",p.offsetMs).put("frameId",p.frameId).put("frameTimestampNs",p.frameTimestampNs).put("requestedTimestampNs",p.requestedTimestampNs).put("effectiveOffsetMs",p.effectiveOffsetMs).put("errorMs",p.errorMs).put("jpegNs",p.jpegNs).put("file",p.file.name).put("jpegCompletedElapsedNs",p.jpegCompletedElapsedNs).put("diagnostic",p.diagnostic?.let(::diagnosticToJson) ?: org.json.JSONObject.NULL)) }
             val requests=org.json.JSONArray();e.requests.forEach { p -> requests.put(org.json.JSONObject().put("offsetMs",p.offsetMs).put("requestedTimestampNs",p.requestedTimestampNs).put("selectedTimestampNs",p.selectedTimestampNs ?: org.json.JSONObject.NULL).put("frameId",p.frameId ?: org.json.JSONObject.NULL).put("status",p.status.name).put("reason",p.reason?.name ?: org.json.JSONObject.NULL)) }
             array.put(org.json.JSONObject().put("sequence",e.sequence).put("classification",e.source.classification.name).put("classificationReason",e.source.classificationReason)
                 .put("uncertaintyReason",e.source.uncertaintyReason ?: org.json.JSONObject.NULL).put("timestampNs",e.source.eventTimestampNs)
@@ -1356,10 +1966,11 @@ class MainActivity : ComponentActivity() {
     }
     private fun buildSummaryText():String { render();return panel.text?.toString().orEmpty() }
     private fun exportSessionJson() {
+        val frozen=finalSessionSnapshot ?: freezeSessionSnapshot().also { finalSessionSnapshot=it.copy(summary=panel.text?.toString().orEmpty()) }
         val progress=exportProgress("Esportazione JSON")
         eventIoExecutor.execute {
             val result=runCatching {
-                val json=sessionExportJson().toString(2).toByteArray(Charsets.UTF_8)
+                val json=sessionExportJson(frozen).toString(2).toByteArray(Charsets.UTF_8)
                 createPublicDownload(exportName("json"),"application/json") { it.write(json) }
             }
             runOnUiThread {
@@ -1375,13 +1986,14 @@ class MainActivity : ComponentActivity() {
             .setNegativeButton("Annulla",null).setPositiveButton("Esporta ZIP") { _,_ -> exportSessionZip() }.show()
     }
     private fun exportSessionZip() {
+        val frozen=finalSessionSnapshot ?: freezeSessionSnapshot().also { finalSessionSnapshot=it.copy(summary=panel.text?.toString().orEmpty()) }
         val progress=exportProgress("Creazione ZIP con foto")
         eventIoExecutor.execute {
             val result=runCatching {
-                val snapshot=synchronized(eventLock) { events.filter { it.sessionId==activeSessionId }.map { it.copy(photos=it.photos.toMutableList()) } }
+                val snapshot=frozen.events
                 createPublicDownload(exportName("zip"),"application/zip") { output ->
                     ZipOutputStream(output).use { zip ->
-                        zip.putNextEntry(ZipEntry("session.json"));zip.write(sessionExportJson().toString(2).toByteArray(Charsets.UTF_8));zip.closeEntry()
+                        zip.putNextEntry(ZipEntry("session.json"));zip.write(sessionExportJson(frozen).toString(2).toByteArray(Charsets.UTF_8));zip.closeEntry()
                         snapshot.flatMap { it.photos }.distinctBy { it.file.absolutePath }.filter { it.file.isFile }.forEach { photo ->
                             zip.putNextEntry(ZipEntry("photos/${photo.file.name}"));photo.file.inputStream().use { it.copyTo(zip) };zip.closeEntry()
                         }
@@ -1423,6 +2035,28 @@ class MainActivity : ComponentActivity() {
         val intent=Intent(Intent.ACTION_SEND).apply { type=mime;putExtra(Intent.EXTRA_STREAM,uri);clipData=android.content.ClipData.newUri(contentResolver,"GranVolpePlus diagnostics",uri);addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION) }
         startActivity(Intent.createChooser(intent,"Condividi diagnostica"))
     }
-    override fun onPause() { savePersistentUiState();super.onPause(); if (active) { autoDetecting=false; stopCapture(); status("Acquisizione interrotta dal lifecycle; durata congelata") } }
-    override fun onDestroy() { savePersistentUiState();autoDetecting=false; cameraExecutor.shutdown(); jpegExecutor.shutdown(); photoScheduler.shutdown(); eventIoExecutor.shutdown(); super.onDestroy() }
+    private fun setForegroundKeepScreenOn(enabled:Boolean) {
+        val keep=enabled && !isFinishing && !isDestroyed
+        if(::appRoot.isInitialized) appRoot.keepScreenOn=keep
+        if(keep) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+    }
+    override fun onResume() {
+        super.onResume()
+        setForegroundKeepScreenOn(true)
+        recordCameraTransition("Activity.onResume keepScreenOn=${window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON != 0} attached=${::preview.isInitialized && preview.isAttachedToWindow}")
+        if(::preview.isInitialized && preview.visibility==View.VISIBLE && preview.previewStreamState.value!=PreviewView.StreamState.STREAMING) schedulePreviewWatchdog()
+    }
+    override fun onPause() {
+        recordCameraTransition("Activity.onPause")
+        setForegroundKeepScreenOn(false)
+        savePersistentUiState()
+        super.onPause()
+        if (active) { autoDetecting=false; stopCapture(); status("Acquisizione interrotta dal lifecycle; durata congelata") }
+    }
+    override fun onDestroy() {
+        recordCameraTransition("Activity.onDestroy")
+        setForegroundKeepScreenOn(false)
+        savePersistentUiState();autoDetecting=false;cameraExecutor.shutdown();jpegExecutor.shutdown();photoScheduler.shutdown();eventIoExecutor.shutdown();super.onDestroy()
+    }
 }

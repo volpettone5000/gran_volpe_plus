@@ -14,6 +14,32 @@ enum class CrossingMode { VALID_DIRECTION, REVERSE_DIRECTION, BOTH_DIRECTIONS }
 enum class CameraPositionMode { FRONTALE, OBLIQUA, LATERALE }
 enum class ReferencePointKind { LOWER_BODY_ESTIMATE, CENTROID_FALLBACK }
 enum class DiagnosticVisualMode { NORMALE, TRACKING, MOVIMENTO, GEOMETRIA }
+enum class SessionLifecycleState { IDLE, READY, RUNNING, STOPPING, COMPLETED, ERROR }
+class SessionLifecycleMachine {
+    @Volatile private var current=SessionLifecycleState.IDLE
+    private var generation=0L
+    @Synchronized fun state()=current
+    @Synchronized fun ready() { if(current==SessionLifecycleState.IDLE || current==SessionLifecycleState.COMPLETED || current==SessionLifecycleState.ERROR) current=SessionLifecycleState.READY }
+    @Synchronized fun begin():Long { check(current==SessionLifecycleState.READY || current==SessionLifecycleState.COMPLETED || current==SessionLifecycleState.ERROR);generation++;current=SessionLifecycleState.RUNNING;return generation }
+    @Synchronized fun requestStop(token:Long):Boolean { if(token!=generation || current!=SessionLifecycleState.RUNNING) return false;current=SessionLifecycleState.STOPPING;return true }
+    @Synchronized fun finishStop(token:Long):Boolean { if(token!=generation || current!=SessionLifecycleState.STOPPING) return false;current=SessionLifecycleState.COMPLETED;return true }
+    @Synchronized fun fail(token:Long) { if(token==generation) current=SessionLifecycleState.ERROR }
+    @Synchronized fun callbackMayCommit(token:Long)=token==generation && (current==SessionLifecycleState.RUNNING || current==SessionLifecycleState.STOPPING)
+}
+object StopDrainPolicy {
+    const val WATCHDOG_MS=3_000L
+    const val MAX_NORMAL_DRAIN_MS=2_500L
+    fun normalDrainMillis(maxPositivePhotoOffsetMs:Int):Long =
+        (maxPositivePhotoOffsetMs.coerceAtLeast(0).toLong()+100L).coerceAtMost(MAX_NORMAL_DRAIN_MS)
+}
+object SpikeLayoutPolicy {
+    fun previewHeightDp(detection:Boolean,landscape:Boolean):Int = when {
+        detection && landscape -> 260
+        detection -> 420
+        landscape -> 180
+        else -> 230
+    }
+}
 data class NormalizedPoint(val x:Float,val y:Float) { init { require(x in 0f..1f && y in 0f..1f) } }
 data class FinishLine(val a:NormalizedPoint,val b:NormalizedPoint,val validSide:Int=1) {
     init { require(validSide==1 || validSide == -1);require(kotlin.math.hypot((b.x-a.x).toDouble(),(b.y-a.y).toDouble())>=.06) { "Segmento traguardo troppo corto" } }
@@ -27,6 +53,90 @@ data class NormalizedCrop(val left:Float=0f,val top:Float=0f,val right:Float=1f,
     init { require(left>=0f && top>=0f && right<=1f && bottom<=1f && left<right && top<bottom) }
     companion object { val FULL=NormalizedCrop() }
 }
+
+/** Canonical configuration space is the normalized, upright PreviewView content (origin top-left). */
+data class CanonicalFrameGeometry(
+    val imageWidth:Int,val imageHeight:Int,val rotationDegrees:Int,
+    val previewWidth:Int,val previewHeight:Int,val crop:NormalizedCrop=NormalizedCrop.FULL
+) {
+    init { require(imageWidth>0 && imageHeight>0 && previewWidth>0 && previewHeight>0);require(rotationDegrees%90==0) }
+    private val rotation=((rotationDegrees%360)+360)%360
+    private val sourceAspect=if(rotation==90||rotation==270)
+        (crop.bottom-crop.top)*imageHeight/((crop.right-crop.left)*imageWidth)
+    else (crop.right-crop.left)*imageWidth/((crop.bottom-crop.top)*imageHeight)
+    private val viewAspect=previewWidth.toFloat()/previewHeight
+
+    fun previewToAnalysis(u:Float,v:Float):NormalizedPoint {
+        val visible:Float;val ru:Float;val rv:Float
+        if(sourceAspect>viewAspect) { visible=viewAspect/sourceAspect;ru=(1-visible)/2+u*visible;rv=v }
+        else { visible=sourceAspect/viewAspect;ru=u;rv=(1-visible)/2+v*visible }
+        val raw=when(rotation) {90->rv to (1-ru);180->(1-ru) to (1-rv);270->(1-rv) to ru;else->ru to rv}
+        return NormalizedPoint(crop.left+raw.first*(crop.right-crop.left),crop.top+raw.second*(crop.bottom-crop.top))
+    }
+    fun analysisToPreview(x:Float,y:Float):NormalizedPoint {
+        val rx=(x-crop.left)/(crop.right-crop.left);val ry=(y-crop.top)/(crop.bottom-crop.top)
+        val rotated=when(rotation) {90->(1-ry) to rx;180->(1-rx) to (1-ry);270->ry to (1-rx);else->rx to ry}
+        val visible:Float
+        val p=if(sourceAspect>viewAspect) { visible=viewAspect/sourceAspect;((rotated.first-(1-visible)/2)/visible) to rotated.second }
+        else { visible=sourceAspect/viewAspect;rotated.first to ((rotated.second-(1-visible)/2)/visible) }
+        return NormalizedPoint(p.first,p.second)
+    }
+    fun analysisToJpeg(x:Float,y:Float)=when(rotation) {90->NormalizedPoint(1-y,x);180->NormalizedPoint(1-x,1-y);270->NormalizedPoint(y,1-x);else->NormalizedPoint(x,y)}
+    fun jpegToAnalysis(x:Float,y:Float)=when(rotation) {90->NormalizedPoint(y,1-x);180->NormalizedPoint(1-x,1-y);270->NormalizedPoint(1-y,x);else->NormalizedPoint(x,y)}
+    fun previewToJpeg(u:Float,v:Float):NormalizedPoint { val p=previewToAnalysis(u,v);return analysisToJpeg(p.x,p.y) }
+    fun jpegToPreview(x:Float,y:Float):NormalizedPoint { val p=jpegToAnalysis(x,y);return analysisToPreview(p.x,p.y) }
+    fun mapBounds(transform:(Float,Float)->NormalizedPoint,l:Float,t:Float,r:Float,b:Float):NormalizedZone {
+        val p=listOf(transform(l,t),transform(r,t),transform(l,b),transform(r,b))
+        return NormalizedZone(p.minOf { it.x }.coerceIn(0f,.999f),p.minOf { it.y }.coerceIn(0f,.999f),
+            p.maxOf { it.x }.coerceIn(.001f,1f),p.maxOf { it.y }.coerceIn(.001f,1f))
+    }
+}
+
+object FinishLineValidator {
+    /** Returns null when the finite line is inside the ROI with observable area on both sides. */
+    fun error(zone:NormalizedZone,line:FinishLine,minimumSideClearance:Float=.025f):String? {
+        fun inside(p:NormalizedPoint)=p.x>=zone.left && p.x<=zone.right && p.y>=zone.top && p.y<=zone.bottom
+        if(!inside(line.a)||!inside(line.b)) return "Il segmento A-B deve essere interamente dentro la ROI."
+        val corners=listOf(NormalizedPoint(zone.left,zone.top),NormalizedPoint(zone.right,zone.top),NormalizedPoint(zone.left,zone.bottom),NormalizedPoint(zone.right,zone.bottom))
+        val sides=corners.map { FinishLineGeometry.signedDistance(line,it) }
+        if(sides.minOrNull()!! > -minimumSideClearance || sides.maxOrNull()!! < minimumSideClearance)
+            return "La ROI deve includere spazio osservabile su entrambi i lati del traguardo."
+        return null
+    }
+}
+
+enum class ObservationKind { MOTION_REGION, PERSON }
+enum class ObservationOrigin { CURRENT_FRAME, INTERPOLATED, PREDICTED }
+data class LumaFrame(val pixels:ByteBuffer,val rowStride:Int,val pixelStride:Int,val width:Int,val height:Int,
+    val timestampNs:Long,val frameId:Long,val geometry:CanonicalFrameGeometry)
+data class DetectionObservation(val timestampNs:Long,val frameId:Long,val bounds:NormalizedZone,
+    val kind:ObservationKind,val confidence:Double?,val reference:NormalizedPoint,
+    val origin:ObservationOrigin,val trackId:Long,val state:TrackState)
+data class DetectionResult(val readiness:MotionReadiness,val observations:List<DetectionObservation>,val events:List<MotionEvent>,val processingNs:Long)
+interface DetectionEngine { fun process(frame:LumaFrame):DetectionResult;fun reset() }
+interface FrameCoordinateMapper {
+    fun previewToImage(x:Float,y:Float):NormalizedPoint
+    fun imageToPreview(x:Float,y:Float):NormalizedPoint
+    val normalizedPreviewToImage:AffineCoordinateTransform
+}
+/** ImageProxy Y/UV planes remain in native buffer order; CameraX must not rotate this mapping. */
+object FrameCoordinateContract { const val IMAGE_PROXY_TRANSFORM_USES_ROTATION_DEGREES=false }
+data class AffineCoordinateTransform(val scaleX:Float,val skewX:Float,val translateX:Float,
+    val skewY:Float,val scaleY:Float,val translateY:Float) {
+    fun map(x:Float,y:Float)=NormalizedPoint((scaleX*x+skewX*y+translateX).coerceIn(0f,1f),
+        (skewY*x+scaleY*y+translateY).coerceIn(0f,1f))
+}
+object ImmutableSnapshot {
+    fun <T> list(values:Iterable<T>):List<T> = java.util.Collections.unmodifiableList(values.toList())
+}
+/** Deterministic replay seam used by JVM synthetic sequences and future Y-plane recordings. */
+object DetectionReplay {
+    fun run(engine:DetectionEngine,frames:Iterable<LumaFrame>):List<DetectionResult> {
+        engine.reset()
+        return frames.map(engine::process)
+    }
+}
+
 data class LineCrossing(val fraction:Float,val point:NormalizedPoint,val segmentFraction:Float,val fromSide:Int,val toSide:Int)
 object FinishLineGeometry {
     fun signedDistance(line:FinishLine,p:NormalizedPoint):Float {
@@ -46,15 +156,8 @@ object FinishLineGeometry {
 
 object PreviewCoordinateMapper {
     fun previewToImage(u0: Float,v0: Float,w: Int,h: Int,rotation: Int,viewWidth: Int,viewHeight: Int,crop:NormalizedCrop=NormalizedCrop.FULL): Pair<Float,Float> {
-        val rot=((rotation%360)+360)%360
-        val cropW=(crop.right-crop.left)*w;val cropH=(crop.bottom-crop.top)*h
-        val sourceAspect=if(rot==90||rot==270) cropH/cropW else cropW/cropH
-        val viewAspect=viewWidth.toFloat()/viewHeight
-        val u:Float; val v:Float
-        if(sourceAspect>viewAspect) { val visible=viewAspect/sourceAspect;u=(1-visible)/2+u0*visible;v=v0 }
-        else { val visible=sourceAspect/viewAspect;u=u0;v=(1-visible)/2+v0*visible }
-        val raw=when(rot) {90->v to (1-u);180->(1-u) to (1-v);270->(1-v) to u;else->u to v}
-        return (crop.left+raw.first*(crop.right-crop.left)) to (crop.top+raw.second*(crop.bottom-crop.top))
+        val p=CanonicalFrameGeometry(w,h,rotation,viewWidth,viewHeight,crop).previewToAnalysis(u0,v0)
+        return p.x to p.y
     }
 }
 
@@ -62,6 +165,10 @@ data class PlannedPhoto(val offsetMs:Int,val targetTimestampNs:Long)
 object PhotoRequestPlanner {
     fun plan(eventTimestampNs:Long,offsetsMs:List<Int>)=offsetsMs.distinct().take(9).map { PlannedPhoto(it,eventTimestampNs+it*1_000_000L) }
     fun waitNs(targetTimestampNs:Long,currentTimestampNs:Long)=(targetTimestampNs-currentTimestampNs).coerceAtLeast(0L)
+    fun futureCompletionWaitNs(targetTimestampNs:Long,currentTimestampNs:Long,toleranceNs:Long=PhotoCapturePolicy.DEFAULT_TOLERANCE_NS,callbackSlackNs:Long=20_000_000L):Long {
+        val untilTarget=waitNs(targetTimestampNs,currentTimestampNs)
+        return if(untilTarget==0L) 0L else untilTarget+toleranceNs+callbackSlackNs
+    }
 }
 class BoundedRequestGate(capacity:Int) {
     private val permits=java.util.concurrent.Semaphore(capacity)
@@ -73,6 +180,10 @@ class BoundedRequestGate(capacity:Int) {
 
 data class NormalizedZone(val left: Float = .22f, val top: Float = .14f, val right: Float = .78f, val bottom: Float = .88f) {
     init { require(left in 0f..1f && top in 0f..1f && right in 0f..1f && bottom in 0f..1f && left < right && top < bottom) }
+}
+object FinishGeometryPresets {
+    val FRONT_ZONE=NormalizedZone(.05f,.05f,.95f,.95f)
+    val FRONT_LINE=FinishLine(NormalizedPoint(.15f,.67f),NormalizedPoint(.85f,.67f),validSide=1)
 }
 
 data class MotionConfig(
@@ -88,7 +199,9 @@ data class MotionConfig(
 }
 
 data class MotionRegion(val temporaryId: Long, val left: Float, val top: Float, val right: Float, val bottom: Float, val intensity: Double, val areaPercent: Double, val state: TrackState = TrackState.TRACKING, val referenceX:Float=(left+right)/2f,val referenceY:Float=bottom,val referenceKind:ReferencePointKind=ReferencePointKind.LOWER_BODY_ESTIMATE,
-    val touchesRoiEdge:Boolean=false,val touchesFrameEdge:Boolean=false,val touchesCropEdge:Boolean=false)
+    val touchesRoiEdge:Boolean=false,val touchesFrameEdge:Boolean=false,val touchesCropEdge:Boolean=false,
+    val previousReferenceX:Float=referenceX,val previousReferenceY:Float=referenceY,val velocityX:Float=0f,val velocityY:Float=0f,
+    val stableSide:Int=0,val trajectory:List<NormalizedPoint> = emptyList())
 data class MotionMask(val changedCells:List<NormalizedZone>,val rejectedRegions:List<NormalizedZone>) { companion object { val EMPTY=MotionMask(emptyList(),emptyList()) } }
 data class MotionEvent(
     val id: Long, val eventTimestampNs: Long, val firstFrameTimestampNs: Long, val secondFrameTimestampNs: Long,
@@ -103,7 +216,7 @@ data class MotionEvent(
 data class MotionFrameResult(val readiness: MotionReadiness, val regions: List<MotionRegion>, val events: List<MotionEvent>, val intensity: Double, val globalLightingChange: Boolean, val analysisNs: Long, val droppedRegions:Int=0,val mask:MotionMask=MotionMask.EMPTY)
 
 /** Fixed-grid adaptive luminance detector. It reads Y directly and reuses all large work arrays. */
-class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
+class ClassicMotionDetector(initialConfig: MotionConfig = MotionConfig()) : DetectionEngine {
     @Volatile var totalTracksCreated: Long = 0; private set
     @Volatile var totalReassociations: Long = 0; private set
     @Volatile var validCrossings:Long=0;private set
@@ -124,6 +237,7 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
     private var visited = BooleanArray(0); private var queue = IntArray(0)
     private val tracks = Array(32) { Track() }
     private var nextTrackId = 1L; private var nextEventId = 1L
+    private var activeFrameMapper:FrameCoordinateMapper?=null
     private class Track {
         var id = 0L; var active = false; var x = 0f; var y = 0f; var previousX = 0f; var previousY = 0f
         var hits = 0; var misses = 0; var crossed = false; var pendingEventNs = 0L; var pendingFirstNs = 0L
@@ -133,15 +247,27 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
         var left=0f; var top=0f; var right=0f; var bottom=0f; var vx=0f; var vy=0f
         var stableSide=0; var stableX=0f;var stableY=0f;var stableTimestampNs=0L;var state=TrackState.NEW; var reassociated=false
         var stableSideHits=0; var pendingBeyondHits=0
+        val trajectory=java.util.ArrayDeque<NormalizedPoint>()
     }
     private data class RawZone(val l: Int, val t: Int, val r: Int, val b: Int, val lineA:NormalizedPoint,val lineB:NormalizedPoint)
     private data class Component(val x: Float, val y: Float, val l: Int, val t: Int, val r: Int, val b: Int, val strength: Double, val area: Double,val referenceKind:ReferencePointKind,val accepted:Boolean)
 
-    @Synchronized fun resetModel() { bgInitialized = false; calibrationStartNs = 0; totalTracksCreated=0;totalReassociations=0;validCrossings=0;reverseCrossings=0;insufficientEvidenceCrossings=0;outsideSegmentCrossings=0;discardedCrossings=0;tracks.forEach { it.active = false; it.hits = 0; it.misses = 0; it.crossed = false } }
+    @Synchronized fun resetModel() { bgInitialized = false; calibrationStartNs = 0; totalTracksCreated=0;totalReassociations=0;validCrossings=0;reverseCrossings=0;insufficientEvidenceCrossings=0;outsideSegmentCrossings=0;discardedCrossings=0;tracks.forEach { it.active = false; it.hits = 0; it.misses = 0; it.crossed = false;it.trajectory.clear() } }
+    override fun reset()=resetModel()
+    override fun process(frame:LumaFrame):DetectionResult {
+        val r=processY(frame.pixels,frame.rowStride,frame.pixelStride,frame.width,frame.height,frame.geometry.rotationDegrees,
+            frame.geometry.previewWidth,frame.geometry.previewHeight,frame.timestampNs,frame.geometry.crop)
+        val observations=r.regions.map { DetectionObservation(frame.timestampNs,frame.frameId,
+            NormalizedZone(it.left,it.top,it.right,it.bottom),ObservationKind.MOTION_REGION,null,
+            NormalizedPoint(it.referenceX,it.referenceY),ObservationOrigin.CURRENT_FRAME,it.temporaryId,it.state) }
+        return DetectionResult(r.readiness,observations,r.events,r.analysisNs)
+    }
 
     @Synchronized fun processY(buffer: ByteBuffer, rowStride: Int, pixelStride: Int, imageWidth: Int, imageHeight: Int,
-                               rotationDegrees: Int, viewWidth: Int, viewHeight: Int, timestampNs: Long,crop:NormalizedCrop=NormalizedCrop.FULL,includeMask:Boolean=false): MotionFrameResult {
+                               rotationDegrees: Int, viewWidth: Int, viewHeight: Int, timestampNs: Long,crop:NormalizedCrop=NormalizedCrop.FULL,includeMask:Boolean=false,
+                               coordinateMapper:FrameCoordinateMapper?=null): MotionFrameResult {
         val started = System.nanoTime()
+        activeFrameMapper=coordinateMapper
         val c = config
         if (imageWidth != width || imageHeight != height || bg.size != ceil(imageWidth.toDouble() / c.sampleStep).toInt() * ceil(imageHeight.toDouble() / c.sampleStep).toInt()) {
             width = imageWidth; height = imageHeight
@@ -218,7 +344,7 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
             if(trackIndex<0) for(i in tracks.indices) if(!tracks[i].active || tracks[i].misses>8) { trackIndex=i; break }
             if(trackIndex<0) { droppedRegions++; continue }
             val tr = tracks[trackIndex]
-            if (match == null) { totalTracksCreated++;tr.id = nextTrackId++; tr.active = true; tr.hits = 0; tr.crossed = false; tr.pendingEventNs = 0; tr.pendingBeyondHits=0;tr.stableSideHits=0; tr.x = component.x; tr.y = component.y; tr.vx=0f;tr.vy=0f;tr.stableSide=0;tr.stableX=component.x;tr.stableY=component.y;tr.stableTimestampNs=timestampNs;tr.reassociated=false;tr.state=TrackState.NEW;tr.lastTimestampNs = timestampNs }
+            if (match == null) { totalTracksCreated++;tr.trajectory.clear();tr.id = nextTrackId++; tr.active = true; tr.hits = 0; tr.crossed = false; tr.pendingEventNs = 0; tr.pendingBeyondHits=0;tr.stableSideHits=0; tr.x = component.x; tr.y = component.y; tr.vx=0f;tr.vy=0f;tr.stableSide=0;tr.stableX=component.x;tr.stableY=component.y;tr.stableTimestampNs=timestampNs;tr.reassociated=false;tr.state=TrackState.NEW;tr.lastTimestampNs = timestampNs }
             matched[trackIndex] = true
             tr.previousX = tr.x; tr.previousY = tr.y
             val priorTimestampNs = tr.lastTimestampNs
@@ -274,11 +400,15 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
             val rawBounds = intArrayOf(component.l, component.t, component.r, component.b)
             val displayBounds = rawBoundsToView(rawBounds, imageWidth, imageHeight, rotationDegrees, viewWidth, viewHeight,crop)
             val displayReference=rawPointToView(tr.x,tr.y,imageWidth,imageHeight,rotationDegrees,viewWidth,viewHeight,crop)
+            val displayPrevious=rawPointToView(tr.previousX,tr.previousY,imageWidth,imageHeight,rotationDegrees,viewWidth,viewHeight,crop)
+            val referencePoint=NormalizedPoint(displayReference.first.coerceIn(0f,1f),displayReference.second.coerceIn(0f,1f))
+            tr.trajectory.addLast(referencePoint);while(tr.trajectory.size>12) tr.trajectory.removeFirst()
             val roiEdge=component.l<=zone.l+c.sampleStep || component.r>=zone.r-c.sampleStep || component.t<=zone.t+c.sampleStep || component.b>=zone.b-c.sampleStep
             val frameEdge=component.l<=c.sampleStep || component.t<=c.sampleStep || component.r>=imageWidth-c.sampleStep || component.b>=imageHeight-c.sampleStep
             val cropLeft=(crop.left*imageWidth).toInt();val cropTop=(crop.top*imageHeight).toInt();val cropRight=(crop.right*imageWidth).toInt();val cropBottom=(crop.bottom*imageHeight).toInt()
             val cropEdge=(cropLeft>0 && component.l<=cropLeft+c.sampleStep)||(cropTop>0 && component.t<=cropTop+c.sampleStep)||(cropRight<imageWidth && component.r>=cropRight-c.sampleStep)||(cropBottom<imageHeight && component.b>=cropBottom-c.sampleStep)
-            outputRegions.add(MotionRegion(tr.id, displayBounds[0], displayBounds[1], displayBounds[2], displayBounds[3], component.strength, component.area * 100.0 / (spanW.toDouble() * spanH),tr.state,displayReference.first,displayReference.second,component.referenceKind,roiEdge,frameEdge,cropEdge))
+            outputRegions.add(MotionRegion(tr.id, displayBounds[0], displayBounds[1], displayBounds[2], displayBounds[3], component.strength, component.area * 100.0 / (spanW.toDouble() * spanH),tr.state,displayReference.first,displayReference.second,component.referenceKind,roiEdge,frameEdge,cropEdge,
+                displayPrevious.first,displayPrevious.second,displayReference.first-displayPrevious.first,displayReference.second-displayPrevious.second,currentStableSide,tr.trajectory.toList()))
             if(tr.pendingEventNs!=0L && currentStableSide!=0 && currentStableSide!=tr.pendingToSide) {
                 insufficientEvidenceCrossings++;tr.pendingEventNs=0L;tr.pendingBeyondHits=0
             }
@@ -382,18 +512,21 @@ class MotionDetector(initialConfig: MotionConfig = MotionConfig()) {
     }
     private fun zoneLine(zone:RawZone)=FinishLine(zone.lineA,zone.lineB,config.finishLine.validSide)
     private fun viewToRaw(u0: Float, v0: Float, w: Int, h: Int, rot: Int, vw: Int, vh: Int,crop:NormalizedCrop): Pair<Float,Float> {
-        return PreviewCoordinateMapper.previewToImage(u0,v0,w,h,rot,vw,vh,crop)
+        val p=activeFrameMapper?.previewToImage(u0,v0) ?: CanonicalFrameGeometry(w,h,rot,vw,vh,crop).previewToAnalysis(u0,v0)
+        return p.x to p.y
     }
     private fun rawBoundsToView(a: IntArray, w: Int, h: Int, rot: Int, vw: Int, vh: Int,crop:NormalizedCrop): FloatArray {
-        val pts = listOf(a[0].toFloat()/w to a[1].toFloat()/h, a[2].toFloat()/w to a[3].toFloat()/h)
+        // Rotation can move any native corner to any display corner. Transform all
+        // four vertices before rebuilding the axis-aligned preview bounding box.
+        val pts = listOf(a[0].toFloat()/w to a[1].toFloat()/h, a[2].toFloat()/w to a[1].toFloat()/h,
+            a[0].toFloat()/w to a[3].toFloat()/h, a[2].toFloat()/w to a[3].toFloat()/h)
         val mapped = pts.map { (x,y) -> rawPointToView(x,y,w,h,rot,vw,vh,crop) }
         return floatArrayOf(mapped.minOf { it.first }.coerceIn(0f,1f),mapped.minOf { it.second }.coerceIn(0f,1f),mapped.maxOf { it.first }.coerceIn(0f,1f),mapped.maxOf { it.second }.coerceIn(0f,1f))
     }
     private fun rawPointToView(x:Float,y:Float,w:Int,h:Int,rot:Int,vw:Int,vh:Int,crop:NormalizedCrop):Pair<Float,Float> {
-        val rx=(x-crop.left)/(crop.right-crop.left);val ry=(y-crop.top)/(crop.bottom-crop.top)
-        val mapped=when (((rot%360)+360)%360) {90->(1f-ry) to rx;180->(1f-rx) to (1f-ry);270->ry to (1f-rx);else->rx to ry}
-        val aspect=if(rot%180==0) ((crop.right-crop.left)*w)/((crop.bottom-crop.top)*h) else ((crop.bottom-crop.top)*h)/((crop.right-crop.left)*w);val va=vw.toFloat()/vh
-        return if(aspect>va) { val vis=va/aspect;val cropOffset=(1-vis)/2;(mapped.first-cropOffset)/vis to mapped.second }
-            else { val vis=aspect/va;val cropOffset=(1-vis)/2;mapped.first to (mapped.second-cropOffset)/vis }
+        val p=activeFrameMapper?.imageToPreview(x,y) ?: CanonicalFrameGeometry(w,h,rot,vw.coerceAtLeast(1),vh.coerceAtLeast(1),crop).analysisToPreview(x,y)
+        return p.x to p.y
     }
 }
+
+typealias MotionDetector = ClassicMotionDetector

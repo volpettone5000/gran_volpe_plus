@@ -164,6 +164,123 @@ class MotionCoreTest {
         val cropped=PreviewCoordinateMapper.previewToImage(0f,.5f,1280,720,0,1000,1000)
         assertEquals(.21875f,cropped.first,.002f); assertEquals(.5f,cropped.second,.002f)
     }
+    @Test fun canonicalCoordinateTransformsRoundTripAllRotationsCropsAndAspectRatios() {
+        for(rotation in listOf(0,90,180,270)) for(view in listOf(720 to 840,1280 to 720,900 to 900)) {
+            val geometry=CanonicalFrameGeometry(1280,720,rotation,view.first,view.second,NormalizedCrop(.05f,.08f,.95f,.92f))
+            val points=listOf(.1f to .2f,.5f to .5f,.9f to .8f)
+            for((x,y) in points) {
+                val raw=geometry.previewToAnalysis(x,y)
+                val preview=geometry.analysisToPreview(raw.x,raw.y)
+                assertEquals("rotation=$rotation view=$view",x,preview.x,.0001f)
+                assertEquals("rotation=$rotation view=$view",y,preview.y,.0001f)
+                val jpeg=geometry.analysisToJpeg(raw.x,raw.y)
+                val inverse=geometry.jpegToAnalysis(jpeg.x,jpeg.y)
+                assertEquals(raw.x,inverse.x,.0001f);assertEquals(raw.y,inverse.y,.0001f)
+                val previewJpeg=geometry.previewToJpeg(x,y)
+                val jpegPreview=geometry.jpegToPreview(previewJpeg.x,previewJpeg.y)
+                assertEquals("preview/JPEG round trip rotation=$rotation view=$view",x,jpegPreview.x,.0001f)
+                assertEquals("preview/JPEG round trip rotation=$rotation view=$view",y,jpegPreview.y,.0001f)
+            }
+        }
+    }
+    @Test fun reportedRedmiTransformExposesRotationDomainMismatchAndIndependentReferenceReachesEightySevenPercent() {
+        assertFalse("native ImageProxy plane coordinates must not be rotated by ImageProxyTransformFactory",FrameCoordinateContract.IMAGE_PROXY_TRANSFORM_USES_ROTATION_DEGREES)
+        // Values exported by both 1.9.1 field sessions. With a native-height
+        // denominator, inverse y=(1-.11814015)/1.2609419 ends at .69936597.
+        val old=AffineCoordinateTransform(.5625f,0f,0f,0f,1.2609419f,.11814015f)
+        val oldReachableBottom=(1f-old.translateY)/old.scaleY
+        assertEquals(.69936597f,oldReachableBottom,.000001f)
+        assertTrue(old.map(.5f,.70f).y==1f) // prior mapper clipped this to the native buffer edge
+
+        // Independent, already-oriented 720x1280 image in 720x1078 FILL_CENTER.
+        val scaleY=1078f/1280f
+        val translateY=101f/1280f
+        for(y in listOf(.05f,.10f,.25f,.50f,.65f,.70f,.75f,.80f,.85f,.90f,.95f)) {
+            val analysisY=translateY+scaleY*y
+            assertTrue("preview y=$y must be addressable",analysisY in 0f..1f)
+            assertEquals(y,(analysisY-translateY)/scaleY,.00001f)
+        }
+        assertTrue("85% line must map inside image",translateY+scaleY*.85f<1f)
+    }
+    @Test fun syntheticGeometricCrossingsCoverRequestedHeightsAndBothDirections() {
+        for(y in listOf(.20f,.40f,.50f,.65f,.70f,.75f,.80f,.85f,.87f)) {
+            val line=FinishLine(NormalizedPoint(.1f,y),NormalizedPoint(.9f,y))
+            val up=FinishLineGeometry.intersection(line,NormalizedPoint(.5f,y-.04f),NormalizedPoint(.5f,y+.04f))
+            val down=FinishLineGeometry.intersection(line,NormalizedPoint(.5f,y+.04f),NormalizedPoint(.5f,y-.04f))
+            assertNotNull("downward crossing at $y",up);assertNotNull("upward crossing at $y",down)
+            assertEquals(y,up!!.point.y,.00001f);assertEquals(y,down!!.point.y,.00001f)
+            assertEquals(-up.fromSide,up.toSide);assertEquals(-down.fromSide,down.toSide)
+        }
+    }
+    @Test fun finishLineValidationRejectsLineOutsideRoiAndInsufficientClearance() {
+        val roi=NormalizedZone(.1f,.1f,.9f,.74f)
+        val outside=FinishLine(NormalizedPoint(.2f,.825f),NormalizedPoint(.8f,.86f))
+        assertTrue(FinishLineValidator.error(roi,outside)!!.contains("dentro la ROI"))
+        val inside=FinishLine(NormalizedPoint(.15f,.73f),NormalizedPoint(.85f,.73f))
+        assertTrue(FinishLineValidator.error(roi,inside)!!.contains("entrambi i lati"))
+        assertNull(FinishLineValidator.error(NormalizedZone(.1f,.1f,.9f,.9f),FinishLine.FRONT))
+    }
+    @Test fun engineSeamKeepsSourceTimestampAndMarksClassicOutputAsMotion() {
+        val engine:DetectionEngine=ClassicMotionDetector()
+        val ts=9_876_543_210L
+        val geometry=CanonicalFrameGeometry(width,height,0,width,height)
+        val result=engine.process(LumaFrame(frame(),width,1,width,height,ts,42,geometry))
+        assertTrue(result.processingNs>0)
+        assertTrue(result.observations.all { it.timestampNs==ts && it.frameId==42L && it.kind==ObservationKind.MOTION_REGION })
+        engine.reset()
+    }
+    @Test fun syntheticYPlaneReplayPreservesFrameIdentityAndFuturePhotoSlack() {
+        val engine:DetectionEngine=ClassicMotionDetector()
+        val geometry=CanonicalFrameGeometry(width,height,0,width,height)
+        val frames=(0L..4L).map { index -> LumaFrame(frame(),width,1,width,height,5_000_000_000L+index*33_333_333L,100L+index,geometry) }
+        val replay=DetectionReplay.run(engine,frames)
+        assertEquals(5,replay.size)
+        assertTrue(replay.all { it.observations.all { observation -> observation.frameId in 100L..104L } })
+        assertEquals(180_000_000L,PhotoRequestPlanner.futureCompletionWaitNs(1_100_000_000L,1_000_000_000L))
+        assertEquals(0L,PhotoRequestPlanner.futureCompletionWaitNs(1_000_000_000L,1_000_000_000L))
+    }
+    @Test fun flutterFacingCrossingContractAllowsPhotosToArriveAfterEvent() {
+        val event=CrossingEventV1(eventId="session-1:42",sessionId="session-1",sensorTimestampNs=9_000_000L,
+            timestampDomain=NativeTimestampDomain.ANDROID_SENSOR_UNKNOWN,monotonicTimestampNs=null,timestampUncertaintyNs=null,
+            direction=NativeCrossingDirection.TOP_TO_BOTTOM,crossingPoint=NormalizedCrossingPoint(.4f,.7f),trackIds=listOf(7L),
+            classification=NativeCrossingClassification.UNCERTAIN,confidence=null,uncertaintyReason="occlusion",engineVersion="classic-1.8")
+        assertTrue(event.photoReferences.isEmpty())
+        val photo=NativePhotoReference("photo-1",event.eventId,43,9_033_333L,0,"content://opaque/photo-1")
+        assertEquals(event.eventId,event.copy(photoReferences=listOf(photo)).photoReferences.single().eventId)
+    }
+    @Test fun observationReplayFileRoundTripsVersionedGeometryTrackingAndCrossing() {
+        val config=ReplayConfiguration(NormalizedZone(.1f,.1f,.9f,.9f),FinishLine.FRONT,CrossingMode.VALID_DIRECTION,55,2,8,32,2,82,.012f)
+        val geometry=ReplayGeometry(1280,720,90,720,840,NormalizedCrop(.05f,.02f,.95f,.98f),AffineCoordinateTransform(.1f,0f,.2f,0f,.15f,.1f))
+        val observation=ReplayObservation(8,NormalizedZone(.3f,.4f,.5f,.8f),NormalizedPoint(.4f,.75f),TrackState.CROSSED,ObservationOrigin.CURRENT_FRAME,.84,NormalizedPoint(.38f,.7f),.02f,.05f,1,listOf(NormalizedPoint(.2f,.3f),NormalizedPoint(.4f,.75f)))
+        val crossing=ReplayCrossing(9,8_765_432_100L,8_700_000_000L,8_800_000_000L,MotionDirection.TOP_TO_BOTTOM,NormalizedPoint(.4f,.72f),listOf(8),MotionClassification.SINGLE_PASS,"stable two-side crossing",-1,1)
+        val session=DiagnosticReplaySession(sessionId="session-test",engineVersion="classic-1.8",configuration=config,geometry=geometry,frames=listOf(ReplayObservationFrame(77,8_800_000_000L,listOf(observation),listOf(crossing))))
+        assertEquals(session,DiagnosticReplayCodec.decode(DiagnosticReplayCodec.encode(session)))
+        val file=java.io.File.createTempFile("gv-replay-",".bin")
+        try { DiagnosticReplayCodec.write(file,session);assertEquals(session,DiagnosticReplayCodec.read(file)) } finally { file.delete() }
+    }
+    @Test fun immutableSessionSnapshotListsCopyAndRejectMutation() {
+        val source=mutableListOf("crossing-1")
+        val frozen=ImmutableSnapshot.list(source)
+        source.add("late-callback")
+        assertEquals(listOf("crossing-1"),frozen)
+        assertTrue(runCatching { @Suppress("UNCHECKED_CAST") (frozen as MutableList<String>).add("mutation") }.isFailure)
+    }
+    @Test fun previewLayoutKeepsMoreControlsVisibleInLandscape() {
+        assertEquals(420,SpikeLayoutPolicy.previewHeightDp(true,false))
+        assertEquals(260,SpikeLayoutPolicy.previewHeightDp(true,true))
+        assertEquals(180,SpikeLayoutPolicy.previewHeightDp(false,true))
+    }
+    @Test fun realCollaudo17GeometryRemainsInvalidAndCanonicalMapsPhotoRotation() {
+        val roi=NormalizedZone(.3695185f,0f,.92951846f,.74f)
+        val line=FinishLine(NormalizedPoint(.375f,.825f),NormalizedPoint(.94305557f,.8666667f))
+        assertTrue(FinishLineValidator.error(roi,line)!!.contains("dentro la ROI"))
+        val geometry=CanonicalFrameGeometry(1280,720,90,720,840,NormalizedCrop.FULL)
+        val start=geometry.previewToJpeg(.375f,.825f)
+        val back=geometry.jpegToAnalysis(start.x,start.y)
+        assertTrue(start.x in 0f..1f && start.y in 0f..1f)
+        assertTrue(back.x in 0f..1f && back.y in 0f..1f)
+        assertEquals(.375f,geometry.analysisToPreview(back.x,back.y).x,.0001f)
+    }
     @Test fun classificationAcceptsSlowAndFastSingleTrackWithFragmentedSilhouette() {
         val slow=MotionClassifier.classify(3,7,9.0,true,false)
         val fast=MotionClassifier.classify(2,3,15.0,true,false)
@@ -268,6 +385,12 @@ class MotionCoreTest {
         val mapped=PhotoDiagnosticMapping.map(diagnostic)
         assertEquals(MotionLineAxis.HORIZONTAL,mapped.lineAxis); assertEquals(7L,mapped.regions.single().temporaryId)
         assertTrue(mapped.roi.left<mapped.roi.right && mapped.roi.top<mapped.roi.bottom)
+        val crossing=MotionEvent(id=9,eventTimestampNs=1_001_234L,firstFrameTimestampNs=900_000L,secondFrameTimestampNs=1_000_000L,
+            direction=MotionDirection.TOP_TO_BOTTOM,intensity=.8,regions=1,ambiguous=false,crossingX=.5f,crossingY=.6f)
+        val withCrossing=PhotoDiagnosticMapping.map(diagnostic.copy(events=listOf(crossing)))
+        assertEquals(ObservationOrigin.INTERPOLATED,withCrossing.markers.single().origin)
+        assertEquals(1.0,withCrossing.markers.single().relativeMs,.0001)
+        assertEquals(1234L,withCrossing.sensorTimestampNs)
     }
     @Test fun finiteFinishLineGeometryHandlesHorizontalVerticalAndObliqueSegments() {
         val horizontal=FinishLine(NormalizedPoint(.2f,.5f),NormalizedPoint(.8f,.5f))
