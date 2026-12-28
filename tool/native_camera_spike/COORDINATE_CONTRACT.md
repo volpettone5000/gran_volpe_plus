@@ -25,3 +25,11 @@ Each frame photo diagnostic includes the direct and inverse normalized affine ma
 ## AI preprocessing (2.0-spike)
 
 The AI sampler maps canonical PreviewView coordinates to native ImageProxy coordinates with the CameraX affine transform. It samples YUV_420_888 with plane row and pixel strides, letterboxes to 300x300, then removes padding from model boxes before returning normalized preview coordinates. Buffer rotation is not applied a second time. See [AI_ENGINE.md](AI_ENGINE.md).
+
+## AI person tracking and finish-line timing (2.1-spike)
+
+AI boxes are mapped by the existing CameraX affine transform into the same normalized, upright `PreviewView` coordinate system as A and B. The AI reference defaults to BOTTOM_CENTER; LOWER_BODY and TORSO_ESTIMATE are estimates, not measured foot/torso positions. `FinishLineGeometry.signedDistance` defines positive side with the directed A-to-B normal. A crossing is accepted only from `-validSide` to `validSide` and only when its intersection projects onto the finite A-B segment. The UI arrow follows that same normal. Swapping A/B changes the normal and accepted direction; it is not compensated by an empirical flip.
+
+The event time is interpolated between two real AI observations using source sensor timestamps and signed distances. Store both endpoints, distances, source interval, interpolated point/time and confirmation time. This gives a sub-frame estimate only under a locally linear trajectory; it does not establish millisecond field accuracy. Sensor timestamps, monotonic time and UTC remain separate domains. Missing/long intervals and moderate-confidence tracks must remain reviewable.
+
+A line projected in PreviewView is still an image-space line. BOTTOM_CENTER does not prove foot contact on the physical floor; perspective, occlusion, camera height and visible bounding-box truncation affect the estimate. A torso estimate refers to a different projected location and does not model a vertical plane. For an initial front-facing trial, place a physical floor line and configure BOTTOM_CENTER; validate calibration and direction on the device before interpreting event times as race timing.

@@ -234,3 +234,7 @@ Release signing is explicitly bound to `%USERPROFILE%\.android\debug.keystore`, 
 ## AI person engine (2.0-spike)
 
 The offline CPU model, setup, license, transform contract, benchmark status, and current limits are documented in [AI_ENGINE.md](AI_ENGINE.md). Mode F starts with AI PERSONE; use the MOTORE button to select CLASSICO. Hold MOTORE to choose 3, 5, 8, 10, or 15 inference requests per second. No Redmi performance result is claimed.
+
+## Native camera 2.1-spike
+
+The isolated Android experiment now includes the offline TFLite person engine, geometric multi-person tracking, directed finish-line crossing, local arrival cues, event-photo scheduling and JSON/ZIP diagnostics. It remains separate from Flutter and the race database: native events provide timestamp, direction, track and photo references for a future bridge. See `tool/native_camera_spike/AI_ENGINE.md`, `FLUTTER_INTEGRATION.md` and `COORDINATE_CONTRACT.md` for limits and the quick field protocol. Version 2.1 is experimental; field crossing accuracy still requires an operator-run trial.

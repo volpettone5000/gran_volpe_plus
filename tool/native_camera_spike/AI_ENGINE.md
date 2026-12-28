@@ -31,3 +31,28 @@ Per sostituire il modello, mettere il nuovo `.tflite` in `app/src/main/assets`, 
 ## Protocollo Redmi
 
 Con consenso dell’operatore, verificare prima il seriale `K79HQGZ9CEBAGI9T`, modello/Android/ABI/SoC/memoria. Installare con `adb install -r` mantenendo dati e certificato. Avviare preview e sessioni offline consecutive, osservare FPS CameraX, inferenze/s, percentile p95, salti occupato, heap, STOP e export. Non acquisire foto ambientali senza consenso. Registrare separatamente dati camera e AI. Accettare risultati soltanto con immagini di prova lecite e valutazione manuale di persone piccole, bambini, parzialmente occluse e affiancate.
+
+## Motore AI, tracking e traguardo — 2.1-spike
+
+La variante 2.1-spike conserva il modello SSD MobileNet V1 COCO TFLite incluso nella 2.0, l'indice tensoriale `person = 0`, input UINT8 1x300x300x3, sampling YUV CameraX/letterbox verificati e backend CPU. Il motore AI è indipendente dal rilevatore classico; il classico resta selezionabile.
+
+Il tracking AI è geometrico, temporaneo e senza biometria. Usa soglie create/maintain/candidate configurabili, associazione uno-a-uno ordinata per costo con predizione di velocità basata sui timestamp sorgente, stati tentative/confirmed/temporarily lost/terminated, mantenimento configurabile e storico traiettoria limitato. Le box deboli annidate sono soppresse soltanto quando risultano piccole e nettamente meno confidenti; non si applica una soppressione universale alle persone sovrapposte. Confidence, box e motivazioni sono esportati.
+
+Il crossing usa il punto configurabile BOTTOM_CENTER (predefinito), LOWER_BODY oppure TORSO_ESTIMATE, la distanza con segno dalla linea A-B, la verifica sul segmento finito e `validSide` della geometria. Due osservazioni AI reali delimitano il crossing; il timestamp viene interpolato linearmente dai timestamp sensore e dalle distanze firmate. Gli intervalli lunghi e le tracce a confidence moderata diventano eventi da verificare. Una predizione non genera un evento. Può essere emesso un nuovo evento della stessa traccia dopo ritorno stabile sull'altro lato; non c'è cooldown globale.
+
+Gli eventi AI riusano lo storico e lo scheduler JPEG della sessione: il timestamp crossing è il riferimento degli offset; per il profilo RAPIDO sono -200, -100, 0, +100 e +200 ms. Il salvataggio centrale ha priorità. La conferma audio locale usa ToneGenerator sullo stream musicale, rispettando il volume di sistema, e offre ON/OFF, livello relativo, prova e doppio bip separato. L'audio non cambia il timestamp.
+
+L'export locale JSON/ZIP include riepilogo, configurazione, metriche aggregate, campioni limitati di detection, tracce, crossing, fotografie e parametri audio. Non contiene immagini AI 300x300. Le foto personali e i log del Redmi restano artefatti locali ignorati da Git.
+
+### Limiti da mantenere espliciti
+
+La prova Redmi 2.0 ha misurato circa 5,37 inferenze/s a 15 richieste/s, circa 139 ms di latenza media e falsi positivi/duplicati su scena vuota. Le soglie e il tracker 2.1 riducono i casi isolati, ma non dimostrano accuratezza podistica. Il campo può sovrastimare le persone; bambini, sovrapposizioni, occlusioni e cambio ID richiedono sequenze controllate. L'interpolazione non certifica precisione al millisecondo. Un nuovo collaudo umano di attraversamento non è stato eseguito.
+
+### Collaudo rapido
+
+1. Avviare modalità F, selezionare AI PERSONE, confermare la linea A-B e controllare il verso della freccia.
+2. Usare scena vuota: verificare inizializzazione TFLite, CameraX, FPS, inferenze e assenza di eventi.
+3. Per un collaudo umano autorizzato, attraversare il segmento in entrambi i versi e controllare traccia, timestamp, bip e fotografie nel relativo storico.
+4. Premere STOP, poi avviare una seconda sessione. Verificare che un'inferenza pendente non sia accettata nella sessione nuova.
+5. Esportare JSON e ZIP dal pannello Risultati in `Download/GranVolpePlus/`; gli export restano disponibili anche senza arrivi.
+6. Non usare screenshot o foto ambientali nei test automatici; il test strumentale con persone richiede autorizzazione esplicita.

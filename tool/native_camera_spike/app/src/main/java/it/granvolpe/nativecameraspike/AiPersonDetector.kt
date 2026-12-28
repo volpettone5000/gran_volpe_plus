@@ -14,7 +14,8 @@ import kotlin.math.min
 
 /** TensorFlow Detection Model Zoo SSD MobileNet V1 COCO TFLite adapter. */
 class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -> Unit = {},
-                       private val onError: (String) -> Unit = {}) : DetectionEngine, AutoCloseable {
+                       private val onError: (String) -> Unit = {},
+                       private val finishLine: () -> FinishLine = { FinishGeometryPresets.FRONT_LINE }) : DetectionEngine, AutoCloseable {
     companion object {
         const val INPUT = 300
         const val MODEL_ASSET = "ssd_mobilenet_v1.tflite"
@@ -29,7 +30,17 @@ class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -
     private val closed = AtomicBoolean(false)
     private val submitted = AtomicLong(); private val completed = AtomicLong(); private val skippedBusy = AtomicLong()
     private val skippedRate = AtomicLong()
+    private val diagnosticLogCount=java.util.concurrent.atomic.AtomicInteger()
+    private val inferenceEpoch=AiInferenceSessionGate()
     private val latencySamples = ArrayDeque<Double>()
+    private val preprocessSamples = ArrayDeque<Double>()
+    private val postprocessSamples = ArrayDeque<Double>()
+    private val trackingSamples = ArrayDeque<Double>()
+    private val modelSamples = ArrayDeque<Double>()
+    private val trackingCore = AiPersonTrackingCore()
+    var trackingConfig: AiTrackingConfig
+        get() = trackingCore.config
+        set(value) { trackingCore.config = value }
     @Volatile private var synchronousFrame: AiFrameResult? = null
     @Volatile var inferenceHz: Int = 8
     @Volatile var lastError: String? = null
@@ -50,23 +61,25 @@ class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -
         val outputs=(0 until interpreter.outputTensorCount).joinToString(";") { i ->
             val tensor=interpreter.getOutputTensor(i); "${tensor.name()} shape=${tensor.shape().contentToString()} type=${tensor.dataType()}"
         }
-        android.util.Log.i("GranVolpeAI","MODEL_READY asset=$MODEL_ASSET bytes=${afdLength(context)} backend=CPU threads=2 input=${interpreter.getInputTensor(0).shape().contentToString()} type=${interpreter.getInputTensor(0).dataType()} inputQuantScale=${interpreter.getInputTensor(0).quantizationParams().scale} inputZeroPoint=${interpreter.getInputTensor(0).quantizationParams().zeroPoint} outputs=[$outputs] personOutputClassIndex=$PERSON_OUTPUT_CLASS_INDEX personCocoCategoryId=$PERSON_COCO_CATEGORY_ID confidenceThreshold=0.35")
+        android.util.Log.i("GranVolpeAI","MODEL_READY asset=$MODEL_ASSET bytes=${afdLength(context)} backend=CPU threads=2 input=${interpreter.getInputTensor(0).shape().contentToString()} type=${interpreter.getInputTensor(0).dataType()} inputQuantScale=${interpreter.getInputTensor(0).quantizationParams().scale} inputZeroPoint=${interpreter.getInputTensor(0).quantizationParams().zeroPoint} outputs=[$outputs] personOutputClassIndex=$PERSON_OUTPUT_CLASS_INDEX personCocoCategoryId=$PERSON_COCO_CATEGORY_ID confidenceCreate=${trackingCore.config.createConfidence} confidenceMaintain=${trackingCore.config.maintainConfidence} confidenceCandidateFloor=${trackingCore.config.candidateConfidence}")
     }
 
     /** Takes an owned NV21 copy. ImageProxy is already closed when inference starts. */
     fun submitNv21(bytes: ByteArray, width: Int, height: Int, timestampNs: Long, frameId: Long,
                    mapper: AffineCoordinateTransform, previewWidth: Int, previewHeight: Int) {
+        val epoch=inferenceEpoch.token()
         if (!reserveInferenceSlot()) return
-        enqueue(bytes, width, height, timestampNs, frameId, mapper, previewWidth, previewHeight)
+        enqueue(bytes, width, height, timestampNs, frameId, mapper, previewWidth, previewHeight,epoch)
     }
     fun submitPlanes(y: ByteBuffer, yRow: Int, yPixel: Int, u: ByteBuffer, uRow: Int, uPixel: Int,
                      v: ByteBuffer, vRow: Int, vPixel: Int, width: Int, height: Int,
                      timestampNs: Long, frameId: Long, mapper: AffineCoordinateTransform,
                      previewWidth: Int, previewHeight: Int) {
+        val epoch=inferenceEpoch.token()
         if (!reserveInferenceSlot()) return
         val owned = ByteArray(width * height * 3 / 2)
         YuvCompact.copyInto(y, yRow, yPixel, u, uRow, uPixel, v, vRow, vPixel, width, height, false, owned)
-        enqueue(owned, width, height, timestampNs, frameId, mapper, previewWidth, previewHeight)
+        enqueue(owned, width, height, timestampNs, frameId, mapper, previewWidth, previewHeight,epoch)
     }
     private fun reserveInferenceSlot(): Boolean {
         if (closed.get()) return false
@@ -79,20 +92,25 @@ class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -
         return true
     }
     private fun enqueue(bytes: ByteArray, width: Int, height: Int, timestampNs: Long, frameId: Long,
-                        mapper: AffineCoordinateTransform, previewWidth: Int, previewHeight: Int) {
+                        mapper: AffineCoordinateTransform, previewWidth: Int, previewHeight: Int,epoch:Long) {
         worker.execute {
             try {
                 val start = android.os.SystemClock.elapsedRealtimeNanos()
-                val result = infer(bytes, width, height, timestampNs, frameId, mapper, previewWidth, previewHeight)
+                val result = infer(bytes, width, height, timestampNs, frameId, mapper, previewWidth, previewHeight,epoch)
                 lastInferenceMs = (android.os.SystemClock.elapsedRealtimeNanos() - start) / 1e6
                 synchronized(latencySamples) { latencySamples.addLast(lastInferenceMs); while(latencySamples.size>512) latencySamples.removeFirst() }
                 completed.incrementAndGet(); lastError = null
-                android.util.Log.i("GranVolpeAI","INFER_DONE frame=$frameId sensorNs=$timestampNs inferenceMs=${"%.2f".format(lastInferenceMs)} detections=${result.people.size}")
+                android.util.Log.i("GranVolpeAI","INFER_DONE frame=$frameId sensorNs=$timestampNs inferenceMs=${"%.2f".format(lastInferenceMs)} rawDetections=${result.rawDetectionCount} candidates=${result.candidateCount} confirmed=${result.confirmedTrackCount} detections=${result.people.size} crossings=${result.crossings.size} duplicateSuppressed=${result.suppressedDuplicateCount} preprocessMs=${result.preprocessMs} modelMs=${result.modelInferenceMs} postprocessMs=${result.postprocessMs} trackingMs=${result.trackingMs}")
                 val detail=result.people.joinToString(prefix="[",postfix="]") { p ->
                     "track=${p.trackId},class=${p.classId},confidence=${"%.5f".format(p.confidence)},box=${p.bounds},predicted=${p.predicted}"
                 }
-                android.util.Log.i("GranVolpeAI","DETECTION_RESULT frame=$frameId timestampNs=$timestampNs simultaneousPeople=${result.people.size} detections=$detail")
-                if (!closed.get()) onResult(result.copy(inferenceMs = lastInferenceMs))
+                android.util.Log.i("GranVolpeAI","DETECTION_RESULT frame=$frameId timestampNs=$timestampNs simultaneousPeople=${result.confirmedTrackCount} detections=$detail")
+                if(diagnosticLogCount.getAndIncrement()<80) {
+                    val raw=result.diagnostics.joinToString(prefix="[",postfix="]") { d -> "class=${d.detection.classId},confidence=${d.detection.confidence},box=${d.detection.bounds},disposition=${d.disposition},reason=${d.reason}" }
+                    val best=result.diagnostics.maxByOrNull { it.detection.confidence }
+                    android.util.Log.i("GranVolpeAIDiag","RAW frame=$frameId numDetections=${result.rawDetectionCount} classIndices=${result.diagnostics.map { it.detection.classId-1 }} confidences=${result.diagnostics.map { it.detection.confidence }} boxes=${result.diagnostics.map { it.detection.bounds }} best=${best?.detection} exclusions=${result.diagnostics.filter { it.disposition !in setOf(AiDetectionDisposition.CANDIDATE,AiDetectionDisposition.TRACKED) }.map { it.reason }} duplicates=${result.suppressedDuplicateCount} detail=$raw")
+                }
+                if (!closed.get() && inferenceEpoch.mayPublish(epoch)) onResult(result.copy(inferenceMs = lastInferenceMs))
             } catch (t: Throwable) { lastError = "${t.javaClass.simpleName}: ${t.message}"; if(!closed.get()) onError(lastError!!) }
             finally { busy.set(false) }
         }
@@ -108,23 +126,27 @@ class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -
         java.util.Arrays.fill(nv21, frame.width * frame.height, nv21.size, 128.toByte())
         val g = frame.geometry
         val result = infer(nv21, frame.width, frame.height, frame.timestampNs, frame.frameId,
-            AffineCoordinateTransform(1f, 0f, 0f, 0f, 1f, 0f), g.previewWidth, g.previewHeight)
+            AffineCoordinateTransform(1f, 0f, 0f, 0f, 1f, 0f), g.previewWidth, g.previewHeight,inferenceEpoch.token())
         synchronousFrame = result
         return DetectionResult(MotionReadiness.READY, result.people.map { p -> DetectionObservation(
             frame.timestampNs, frame.frameId, p.bounds, ObservationKind.PERSON, p.confidence.toDouble(),
-            NormalizedPoint((p.bounds.left + p.bounds.right) / 2, p.bounds.bottom), ObservationOrigin.CURRENT_FRAME,
-            p.trackId, TrackState.TRACKING) }, emptyList(), android.os.SystemClock.elapsedRealtimeNanos() - begin)
+            NormalizedPoint((p.bounds.left+p.bounds.right)/2,when(trackingConfig.referenceMode){AiReferenceMode.BOTTOM_CENTER->p.bounds.bottom;AiReferenceMode.LOWER_BODY->p.bounds.top+(p.bounds.bottom-p.bounds.top)*.85f;AiReferenceMode.TORSO_ESTIMATE->p.bounds.top+(p.bounds.bottom-p.bounds.top)*trackingConfig.torsoPercent}),
+            if(p.predicted) ObservationOrigin.PREDICTED else ObservationOrigin.CURRENT_FRAME,p.trackId,
+            when(p.state){AiTrackState.TENTATIVE->TrackState.NEW;AiTrackState.CONFIRMED->TrackState.TRACKING;AiTrackState.TEMPORARILY_LOST->TrackState.LOST;AiTrackState.TERMINATED->TrackState.EXITING}) }, emptyList(), android.os.SystemClock.elapsedRealtimeNanos() - begin)
     }
     override fun reset() {
-        PersonTrackAssociator.reset(); synchronousFrame = null
-        synchronized(latencySamples) { latencySamples.clear() }
+        inferenceEpoch.invalidate()
+        PersonTrackAssociator.reset(); trackingCore.reset(); synchronousFrame = null
+        synchronized(latencySamples) { latencySamples.clear();preprocessSamples.clear();modelSamples.clear();postprocessSamples.clear();trackingSamples.clear() }
         submitted.set(0); completed.set(0); skippedBusy.set(0); skippedRate.set(0)
+        diagnosticLogCount.set(0)
         lastAcceptedNs=0L;lastError=null;lastInferenceMs=0.0
     }
 
     private fun infer(nv21: ByteArray, width: Int, height: Int, timestampNs: Long, frameId: Long,
-                      map: AffineCoordinateTransform, previewWidth: Int, previewHeight: Int): AiFrameResult {
+                      map: AffineCoordinateTransform, previewWidth: Int, previewHeight: Int,epoch:Long): AiFrameResult {
         require(width > 0 && height > 0 && nv21.size >= width * height * 3 / 2)
+        val preprocessStart=android.os.SystemClock.elapsedRealtimeNanos()
         // Model sees canonical upright PreviewView content. Letterbox there, then use
         // CameraX's native ImageProxy affine to sample the original unrotated YUV buffer.
         val ratio = min(INPUT.toFloat() / previewWidth, INPUT.toFloat() / previewHeight)
@@ -149,6 +171,7 @@ class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -
             rgb.put(red.toByte()); rgb.put(green.toByte()); rgb.put(blue.toByte())
         }
         rgb.rewind()
+        val preprocessMs=(android.os.SystemClock.elapsedRealtimeNanos()-preprocessStart)/1e6
         val indexes=(0 until interpreter.outputTensorCount).associateBy { interpreter.getOutputTensor(it).name() }
         val boxesIndex=indexes["TFLite_Detection_PostProcess"] ?: error("Output boxes assente")
         val classesIndex=indexes["TFLite_Detection_PostProcess:1"] ?: error("Output classi assente")
@@ -163,38 +186,68 @@ class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -
         val classes=Array(1) { FloatArray(capacity) }
         val scores=Array(1) { FloatArray(capacity) }
         val countTensor=FloatArray(1)
+        val inferenceStart=android.os.SystemClock.elapsedRealtimeNanos()
         interpreter.runForMultipleInputsOutputs(arrayOf(rgb), mapOf(boxesIndex to boxes,classesIndex to classes,scoresIndex to scores,countIndex to countTensor))
+        val modelMs=(android.os.SystemClock.elapsedRealtimeNanos()-inferenceStart)/1e6
         val count=countTensor[0].toInt().coerceIn(0,capacity)
         val out = ArrayList<AiPersonDetection>()
+        val postStart=android.os.SystemClock.elapsedRealtimeNanos()
         for (i in 0 until count) {
-            if (classes[0][i].toInt() != PERSON_OUTPUT_CLASS_INDEX || scores[0][i] < .35f) continue
             val top = boxes[0][i][0]; val left = boxes[0][i][1]; val bottom = boxes[0][i][2]; val right = boxes[0][i][3]
             // Remove letterbox padding and return to canonical preview coordinates.
             val l = ((left * INPUT - padX) / drawW).coerceIn(0f, 1f)
             val r = ((right * INPUT - padX) / drawW).coerceIn(0f, 1f)
             val t = ((top * INPUT - padY) / drawH).coerceIn(0f, 1f)
             val b = ((bottom * INPUT - padY) / drawH).coerceIn(0f, 1f)
-            if (r > l && b > t) out += AiPersonDetection(NormalizedZone(l, t, r, b), scores[0][i], PERSON_COCO_CATEGORY_ID)
+            if (r > l && b > t) out += AiPersonDetection(NormalizedZone(l, t, r, b), scores[0][i], classes[0][i].toInt()+1)
         }
-        return AiFrameResult(frameId, timestampNs, width, height, map, 0.0,
-            PersonTrackAssociator.update(out, timestampNs))
+        val postprocessMs=(android.os.SystemClock.elapsedRealtimeNanos()-postStart)/1e6
+        val trackingStart=android.os.SystemClock.elapsedRealtimeNanos()
+        if(!inferenceEpoch.mayPublish(epoch)) return AiFrameResult(frameId,timestampNs,width,height,map,preprocessMs+modelMs+postprocessMs,emptyList(),rawDetectionCount=count,preprocessMs=preprocessMs,modelInferenceMs=modelMs,postprocessMs=postprocessMs)
+        val tracked=trackingCore.update(out,timestampNs,finishLine())
+        val trackingMs=(android.os.SystemClock.elapsedRealtimeNanos()-trackingStart)/1e6
+        synchronized(latencySamples) {
+            fun add(q:ArrayDeque<Double>,v:Double){q.addLast(v);while(q.size>512)q.removeFirst()}
+            add(preprocessSamples,preprocessMs);add(modelSamples,modelMs);add(postprocessSamples,postprocessMs);add(trackingSamples,trackingMs)
+        }
+        return AiFrameResult(frameId,timestampNs,width,height,map,preprocessMs+modelMs+postprocessMs+trackingMs,
+            tracked.observations,tracked.crossings,tracked.diagnostics,count,tracked.candidateCount,
+            tracked.confirmedCount,tracked.lostCount,tracked.suppressedDuplicates,modelMs,preprocessMs,postprocessMs,trackingMs)
     }
     fun counters(): AiCounters {
         val values=synchronized(latencySamples) { latencySamples.toList().sorted() }
+        val process=synchronized(latencySamples) { listOf(preprocessSamples.toList(),modelSamples.toList(),postprocessSamples.toList(),trackingSamples.toList()).map { if(it.isEmpty()) 0.0 else it.average() } }
         val mean=if(values.isEmpty()) 0.0 else values.average()
         val p95=if(values.isEmpty()) 0.0 else values[((values.size*.95).toInt().coerceAtMost(values.lastIndex))]
-        return AiCounters(submitted.get(),completed.get(),skippedRate.get(),skippedBusy.get(),mean,p95,lastError)
+        return AiCounters(submitted.get(),completed.get(),skippedRate.get(),skippedBusy.get(),mean,p95,lastError,process[0],process[1],process[2],process[3])
     }
     private fun afdLength(context: Context): Long = context.assets.openFd(MODEL_ASSET).use { it.declaredLength }
-    override fun close() { if (closed.compareAndSet(false, true)) { worker.shutdownNow(); interpreter.close() } }
+    fun invalidatePendingResults() { inferenceEpoch.invalidate() }
+    override fun close() {
+        if(closed.compareAndSet(false,true)) {
+            inferenceEpoch.invalidate();worker.shutdown()
+            Thread({
+                try { while(!worker.awaitTermination(1,java.util.concurrent.TimeUnit.SECONDS)) Unit }
+                catch(_:InterruptedException) { Thread.currentThread().interrupt() }
+                finally { runCatching { interpreter.close() } }
+            },"granvolpe-ai-close").apply { isDaemon=true }.start()
+        }
+    }
 }
 
 /** [classId] is the external COCO category ID; tensor indices stay internal to the decoder. */
-data class AiPersonDetection(val bounds: NormalizedZone, val confidence: Float, val classId: Int, val trackId: Long = 0, val predicted: Boolean = false)
+data class AiPersonDetection(val bounds: NormalizedZone, val confidence: Float, val classId: Int, val trackId: Long = 0,
+                             val predicted: Boolean = false,val state:AiTrackState=AiTrackState.TENTATIVE,
+                             val trajectory:List<NormalizedPoint> = emptyList(),val velocityX:Float=0f,val velocityY:Float=0f)
 data class AiFrameResult(val frameId: Long, val timestampNs: Long, val sourceWidth: Int, val sourceHeight: Int,
-                         val transform: AffineCoordinateTransform, val inferenceMs: Double, val people: List<AiPersonDetection>)
+                         val transform: AffineCoordinateTransform, val inferenceMs: Double, val people: List<AiPersonDetection>,
+                         val crossings:List<AiCrossing> = emptyList(),val diagnostics:List<AiDetectionDiagnostic> = emptyList(),
+                         val rawDetectionCount:Int=0,val candidateCount:Int=0,val confirmedTrackCount:Int=0,val lostTrackCount:Int=0,
+                         val suppressedDuplicateCount:Int=0,val modelInferenceMs:Double=0.0,val preprocessMs:Double=0.0,
+                         val postprocessMs:Double=0.0,val trackingMs:Double=0.0)
 data class AiCounters(val submitted: Long, val completed: Long, val skippedRate: Long, val skippedBusy: Long,
-                      val meanMs: Double, val p95Ms: Double, val error: String?)
+                      val meanMs: Double, val p95Ms: Double, val error: String?,val preprocessMeanMs:Double=0.0,
+                      val modelMeanMs:Double=0.0,val postprocessMeanMs:Double=0.0,val trackingMeanMs:Double=0.0)
 
 /** Short-lived geometric IDs; no appearance, face, or biometric features are retained. */
 object PersonTrackAssociator {

@@ -7,11 +7,24 @@ enum class NativeCameraState { UNINITIALIZED, READY, PREVIEWING, DETECTING, STOP
 enum class NativeTimestampDomain { ANDROID_SENSOR_REALTIME, ANDROID_SENSOR_UNKNOWN, ANDROID_ELAPSED_REALTIME }
 enum class NativeCrossingDirection { LEFT_TO_RIGHT, RIGHT_TO_LEFT, TOP_TO_BOTTOM, BOTTOM_TO_TOP, UNKNOWN }
 enum class NativeCrossingClassification { CONFIRMED_MOTION, POSSIBLE_GROUP, UNCERTAIN }
+enum class NativeAiTrackState { TENTATIVE, CONFIRMED, TEMPORARILY_LOST, TERMINATED }
+enum class NativeAiReferencePoint { BOTTOM_CENTER, LOWER_BODY, TORSO_ESTIMATE }
 enum class NativeFailureCode { PERMISSION, CAMERA_UNAVAILABLE, INVALID_CONFIGURATION, CAMERA_ERROR, STORAGE, LIFECYCLE, INTERNAL }
 
 data class NormalizedCrossingPoint(val x: Float, val y: Float) {
     init { require(x in 0f..1f && y in 0f..1f) }
 }
+
+data class NativeAiTrackObservation(
+    val trackId:Long,val sourceTimestampNs:Long,val bounds:NormalizedZone,val confidence:Double,
+    val state:NativeAiTrackState,val predicted:Boolean,val reference:NormalizedCrossingPoint,
+    val trajectory:List<NormalizedCrossingPoint>,val velocityXPerSecond:Double,val velocityYPerSecond:Double
+) { init { require(trackId>0 && sourceTimestampNs>=0 && confidence in 0.0..1.0);require(trajectory.size<=16) } }
+data class NativeAiTrackingUpdate(
+    val sessionId:String,val sourceTimestampNs:Long,val referencePoint:NativeAiReferencePoint,
+    val rawDetections:Int,val candidateDetections:Int,val confirmedPeople:Int,val lostTracks:Int,
+    val detectionsPerSecond:Double,val latencyMeanMs:Double,val latencyP95Ms:Double,val tracks:List<NativeAiTrackObservation>
+) { init { require(sessionId.isNotBlank() && sourceTimestampNs>=0 && tracks.size<=32) } }
 
 data class NativeFinishLineConfiguration(
     val regionOfInterest: NormalizedZone,
@@ -97,6 +110,7 @@ data class NativeClockCorrelation(
 sealed interface NativeCameraEvent {
     data class StateChanged(val state: NativeCameraState, val detail: String? = null) : NativeCameraEvent
     data class CrossingDetected(val event: CrossingEventV1) : NativeCameraEvent
+    data class PersonTrackingUpdated(val value:NativeAiTrackingUpdate) : NativeCameraEvent
     data class PhotoAvailable(val eventId: String, val photo: NativePhotoReference) : NativeCameraEvent
     data class EventNeedsReview(val event: CrossingEventV1) : NativeCameraEvent
     data class Failure(val code: NativeFailureCode, val message: String, val recoverable: Boolean) : NativeCameraEvent

@@ -20,6 +20,8 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
+import android.media.AudioManager
+import android.media.ToneGenerator
 import android.os.Debug
 import android.os.Bundle
 import android.os.SystemClock
@@ -69,6 +71,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var aiOverlay: AiPersonOverlayView
     private lateinit var engineQuick: Button
     private lateinit var aiDetector: AiPersonDetector
+    private lateinit var arrivalCueRouter: ArrivalCueRouter
+    @Volatile private var toneGenerator:ToneGenerator?=null
+    private val aiHistoryLock=Any()
+    private val aiFrameHistory=ArrayDeque<AiFrameResult>()
     @Volatile private var useAiPersonEngine = true
     private lateinit var panel: TextView
     private lateinit var operatorStatus: TextView
@@ -132,6 +138,7 @@ class MainActivity : ComponentActivity() {
     private val eventLock = Any()
     private val events = ArrayList<StoredMotionEvent>()
     private val eventSequence = AtomicLong()
+    @Volatile private var sessionStartEventSequence=0L
     private val candidateEvents = AtomicLong(); private val confirmedEvents = AtomicLong(); private val ambiguousEvents = AtomicLong()
     private val uncertainEvents = AtomicLong(); private val singleEvents = AtomicLong()
     private val imageRequests = AtomicLong(); private val imagesObtained = AtomicLong(); private val missingImages = AtomicLong()
@@ -275,7 +282,70 @@ class MainActivity : ComponentActivity() {
         android.util.Log.i("GranVolpeCamera",entry)
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); makeUi(); useAiPersonEngine=preferences.getBoolean("aiPersonEngine",true);engineQuick.text=if(useAiPersonEngine) "MOTORE\nAI PERSONE" else "MOTORE\nCLASSICO";aiOverlay.visibility=if(useAiPersonEngine) View.VISIBLE else View.GONE;motionOverlay.visibility=if(useAiPersonEngine) View.GONE else View.VISIBLE;aiDetector=AiPersonDetector(this,{ result -> runOnUiThread { if(useAiPersonEngine) { aiOverlay.update(result);operatorStatus.text="AI · ${result.people.size} persone · ${"%.0f".format(result.inferenceMs)} ms" } } },{ error -> runOnUiThread { if(useAiPersonEngine) operatorStatus.text="AI non disponibile · $error · seleziona CLASSICO" } }); restoreOperatorConfig();configureDetectionProfileListener();loadEvents(); sessionState=SessionLifecycleState.READY;sessionLifecycle.ready(); if (hasPermission()) initializeCamera() else permission.launch(Manifest.permission.CAMERA) }
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        makeUi()
+        useAiPersonEngine=preferences.getBoolean("aiPersonEngine",true)
+        engineQuick.text=if(useAiPersonEngine) "MOTORE\nAI PERSONE" else "MOTORE\nCLASSICO"
+        aiOverlay.visibility=if(useAiPersonEngine) View.VISIBLE else View.GONE
+        motionOverlay.visibility=if(useAiPersonEngine) View.GONE else View.VISIBLE
+        arrivalCueRouter=ArrivalCueRouter { double,volume ->
+            runOnUiThread {
+                toneGenerator?.release()
+                toneGenerator=runCatching { ToneGenerator(AudioManager.STREAM_MUSIC,volume.coerceAtLeast(1)) }.getOrNull()
+                toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP,120)
+                if(double) android.os.Handler(mainLooper).postDelayed({ toneGenerator?.startTone(ToneGenerator.TONE_PROP_BEEP,120) },210)
+            }
+        }
+        arrivalCueRouter.enabled=preferences.getBoolean("arrivalSoundEnabled",true)
+        arrivalCueRouter.doubleBeepEnabled=preferences.getBoolean("arrivalDoubleBeep",true)
+        arrivalCueRouter.volumePercent=preferences.getInt("arrivalSoundVolume",70)
+        aiDetector=AiPersonDetector(this,{ result ->
+            runOnUiThread {
+                if(useAiPersonEngine) {
+                    aiOverlay.finishLine=detector.config.finishLine
+                    aiOverlay.referenceMode=aiDetector.trackingConfig.referenceMode
+                    aiOverlay.torsoPercent=aiDetector.trackingConfig.torsoPercent
+                    aiOverlay.update(result)
+                    if(active && sessionState==SessionLifecycleState.RUNNING) synchronized(aiHistoryLock) { aiFrameHistory.addLast(result);while(aiFrameHistory.size>500)aiFrameHistory.removeFirst() }
+                    val elapsed=((SystemClock.elapsedRealtimeNanos()-sessionStart).coerceAtLeast(1L)/1e9).coerceAtLeast(.001)
+                    val cameraFpsNow=if(active) synchronized(statsLock){received/elapsed} else 0.0
+                    val aiFpsNow=aiDetector.counters().completed/elapsed
+                    operatorStatus.text="PERSONE ${result.confirmedTrackCount} · ARRIVI ${(eventSequence.get()-sessionStartEventSequence).coerceAtLeast(0)} · DA VERIFICARE ${uncertainEvents.get()} · CAM ${"%.1f".format(cameraFpsNow)} · AI ${"%.1f".format(aiFpsNow)}/s"
+                    if(active && autoDetecting) result.crossings.forEach { crossing ->
+                        val classification=if(crossing.uncertain) MotionClassification.UNCERTAIN else MotionClassification.SINGLE_PASS
+                        val box=result.people.firstOrNull { it.trackId==crossing.trackId }?.bounds
+                        val motion=MotionEvent(crossing.eventId,crossing.timestampNs,crossing.firstTimestampNs,crossing.secondTimestampNs,
+                            crossing.direction,crossing.confidence.toDouble(),1,crossing.uncertain,classification,
+                            crossing.uncertaintyReason ?: "ai_person_track_crossing",crossing.crossingPoint.x,crossing.crossingPoint.y,
+                            listOf(crossing.trackId),TrackState.CROSSED,false,true,ReferencePointKind.LOWER_BODY_ESTIMATE,
+                            if(crossing.distanceBefore<0) -1 else 1,if(crossing.distanceAfter<0) -1 else 1,
+                            crossing.distanceBefore,crossing.distanceAfter,box,crossing.uncertaintyReason)
+                        acceptMotionEvent(motion,crossing.secondTimestampNs)
+                        arrivalCueRouter.emit(crossing.eventId,if(crossing.uncertain) ArrivalCue.REVIEW else ArrivalCue.CONFIRMED)
+                    }
+                }
+            }
+        },{ error -> runOnUiThread { if(useAiPersonEngine) operatorStatus.text="AI non disponibile · $error · seleziona CLASSICO" } },{ detector.config.finishLine })
+        aiDetector.inferenceHz=preferences.getInt("aiInferenceHz",8).coerceIn(1,15)
+        aiDetector.trackingConfig=AiTrackingConfig(
+            createConfidence=preferences.getString("aiCreateConfidence",null)?.toFloatOrNull() ?: .60f,
+            maintainConfidence=preferences.getString("aiMaintainConfidence",null)?.toFloatOrNull() ?: .35f,
+            candidateConfidence=preferences.getString("aiCandidateConfidence",null)?.toFloatOrNull() ?: .20f,
+            minArea=preferences.getString("aiMinArea",null)?.toFloatOrNull() ?: .002f,
+            maxArea=preferences.getString("aiMaxArea",null)?.toFloatOrNull() ?: .95f,
+            minHeight=preferences.getString("aiMinHeight",null)?.toFloatOrNull() ?: .035f,
+            maxAspectRatio=preferences.getString("aiMaxAspect",null)?.toFloatOrNull() ?: 5f,
+            maxTrackAgeNs=preferences.getLong("aiTrackRetentionMs",700).coerceIn(150,3000)*1_000_000L,
+            confirmationHits=preferences.getInt("aiConfirmationHits",3).coerceIn(2,8),
+            hysteresis=preferences.getString("aiHysteresis",null)?.toFloatOrNull() ?: .018f,
+            stableSideHits=preferences.getInt("aiStableSideHits",2).coerceIn(1,5),
+            maxCrossingIntervalNs=preferences.getLong("aiMaxCrossingIntervalMs",900).coerceIn(100,3000)*1_000_000L,
+            referenceMode=runCatching { AiReferenceMode.valueOf(preferences.getString("aiReferenceMode","BOTTOM_CENTER")!!) }.getOrDefault(AiReferenceMode.BOTTOM_CENTER),
+            torsoPercent=preferences.getString("aiTorsoPercent",null)?.toFloatOrNull() ?: .55f)
+        restoreOperatorConfig();configureDetectionProfileListener();loadEvents();sessionState=SessionLifecycleState.READY;sessionLifecycle.ready()
+        if(hasPermission()) initializeCamera() else permission.launch(Manifest.permission.CAMERA)
+    }
     private fun hasPermission() = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
     private fun makeUi() {
@@ -397,6 +467,7 @@ class MainActivity : ComponentActivity() {
         sampleStepSpinner.onItemSelectedListener=simpleSelection { i -> detector.config=detector.config.copy(sampleStep=listOf(4,8,12,16)[i]);onDetectionSettingsChanged() }
         confirmationTimeText=TextView(this).apply { text="Durata indicativa: 66.7 ms a 30 FPS";textSize=12f;detectionBody.addView(this) }
         confirmationFramesInput=integerParameter(detectionBody,"Conferma movimento",1,6,1,"frame consecutivi",MotionConfig().confirmationFrames) { detector.config=detector.config.copy(confirmationFrames=it);onDetectionSettingsChanged();updateConfirmationTime() }
+        detectionBody.addView(Button(this).apply { text="IMPOSTAZIONI AVANZATE AI E AUDIO";setOnClickListener { showAiAdvancedSettings() } })
         detectionBody.addView(TextView(this).apply { text="Più sensibilità riduce la soglia Y; area minima elimina regioni piccole; passo maggiore riduce costo e dettaglio. La conferma è una persistenza temporale, non una classificazione persona." })
         lowerReferenceInput=integerParameter(detectionBody,"Riferimento inferiore sagoma",55,98,1,"percento altezza",MotionConfig().lowerReferencePercent) { detector.config=detector.config.copy(lowerReferencePercent=it);onDetectionSettingsChanged() }
         hysteresisInput=integerParameter(detectionBody,"Isteresi linea",3,80,1,"millesimi normalizzati",(MotionConfig().lineHysteresis*1000).toInt()) { detector.config=detector.config.copy(lineHysteresis=it/1000f);onDetectionSettingsChanged() }
@@ -468,7 +539,7 @@ class MainActivity : ComponentActivity() {
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window,false)
         if(buttons.childCount>2) buttons.removeViewAt(2)
         root.removeAllViews()
-        root.addView(TextView(this).apply { text="Gran Volpe Plus · Camera Lab 2.0";textSize=16f;setTypeface(typeface,android.graphics.Typeface.BOLD);setPadding(dp(10),dp(3),dp(10),dp(3)) },LinearLayout.LayoutParams(-1,dp(36)))
+        root.addView(TextView(this).apply { text="Gran Volpe Plus · Camera Lab 2.1";textSize=16f;setTypeface(typeface,android.graphics.Typeface.BOLD);setPadding(dp(10),dp(3),dp(10),dp(3)) },LinearLayout.LayoutParams(-1,dp(36)))
         root.addView(previewFrame,LinearLayout.LayoutParams(-1,0,1f))
         root.addView(operatorStatus,LinearLayout.LayoutParams(-1,dp(40)))
         root.addView(buttons,LinearLayout.LayoutParams(-1,dp(52)))
@@ -768,7 +839,10 @@ class MainActivity : ComponentActivity() {
     private fun startCapture() {
         val provider = cameraProvider ?: return
         if (active) return
-        if(mode.selectedItemPosition==5 && useAiPersonEngine) aiDetector.reset()
+        if(mode.selectedItemPosition==5 && useAiPersonEngine) {
+            aiDetector.reset();arrivalCueRouter.reset()
+            synchronized(aiHistoryLock) { aiFrameHistory.clear() }
+        }
         var validatedPreviewTransform:OutputTransform?=null
         if(mode.selectedItemPosition==5) {
             checkGeometryCompatibility()
@@ -783,6 +857,7 @@ class MainActivity : ComponentActivity() {
         }
         sessionGeneration=sessionLifecycle.begin()
         activeSessionId=java.util.UUID.randomUUID().toString();sessionStartedUtcMs=System.currentTimeMillis()
+        sessionStartEventSequence=eventSequence.get()
         finalSessionSnapshot=null
         acquisitionUnbound=false
         activePhotoOffsets=parsePhotoOffsets()
@@ -921,7 +996,7 @@ class MainActivity : ComponentActivity() {
                         val benchElapsed=entered-aiBenchWindowStartNs
                         if(benchElapsed>=1_000_000_000L) {
                             val c=aiDetector.counters();val seconds=benchElapsed/1e9
-                            android.util.Log.i("GranVolpeBench","window cameraFps=${"%.2f".format(aiBenchCameraFrames/seconds)} inferenceSubmittedPerSec=${"%.2f".format((c.submitted-aiBenchPrevSubmitted)/seconds)} inferenceCompletedPerSec=${"%.2f".format((c.completed-aiBenchPrevCompleted)/seconds)} skippedRate=${c.skippedRate-aiBenchPrevRateSkipped} skippedBusy=${c.skippedBusy-aiBenchPrevBusySkipped} latencyMeanMs=${"%.2f".format(c.meanMs)} latencyP95Ms=${"%.2f".format(c.p95Ms)} error=${c.error ?: "none"}")
+                            android.util.Log.i("GranVolpeBench","window cameraFps=${"%.2f".format(aiBenchCameraFrames/seconds)} inferenceSubmittedPerSec=${"%.2f".format((c.submitted-aiBenchPrevSubmitted)/seconds)} inferenceCompletedPerSec=${"%.2f".format((c.completed-aiBenchPrevCompleted)/seconds)} skippedRate=${c.skippedRate-aiBenchPrevRateSkipped} skippedBusy=${c.skippedBusy-aiBenchPrevBusySkipped} latencyMeanMs=${"%.2f".format(c.meanMs)} latencyP95Ms=${"%.2f".format(c.p95Ms)} preprocessMeanMs=${"%.2f".format(c.preprocessMeanMs)} modelMeanMs=${"%.2f".format(c.modelMeanMs)} postprocessMeanMs=${"%.2f".format(c.postprocessMeanMs)} trackingMeanMs=${"%.2f".format(c.trackingMeanMs)} error=${c.error ?: "none"}")
                             aiBenchWindowStartNs=entered;aiBenchCameraFrames=0;aiBenchPrevSubmitted=c.submitted;aiBenchPrevCompleted=c.completed;aiBenchPrevRateSkipped=c.skippedRate;aiBenchPrevBusySkipped=c.skippedBusy
                         }
                         failureStage="ai_copy"
@@ -1147,6 +1222,7 @@ class MainActivity : ComponentActivity() {
     private fun stopCapture(afterDrain: () -> Unit = {}) {
         if (!active) { afterDrain(); return }
         if (sessionState == SessionLifecycleState.STOPPING || !sessionLifecycle.requestStop(sessionGeneration)) return
+        if(useAiPersonEngine) aiDetector.invalidatePendingResults()
         if(mode.selectedItemPosition==5) autoDetecting=false
         active = false
         sessionState = SessionLifecycleState.STOPPING
@@ -1439,6 +1515,52 @@ class MainActivity : ComponentActivity() {
         }
         render()
     }
+
+    private fun showAiAdvancedSettings() {
+        val cfg=aiDetector.trackingConfig
+        val body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;setPadding(dp(18),dp(8),dp(18),dp(4)) }
+        fun field(title:String,value:String,decimal:Boolean=false):EditText {
+            body.addView(TextView(this).apply { text=title })
+            return EditText(this).apply { setText(value);inputType=if(decimal) android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL else android.text.InputType.TYPE_CLASS_NUMBER;body.addView(this) }
+        }
+        val create=field("Confidence crea traccia (${cfg.createConfidence})",cfg.createConfidence.toString(),true)
+        val maintain=field("Confidence mantieni traccia (${cfg.maintainConfidence})",cfg.maintainConfidence.toString(),true)
+        val candidate=field("Confidence minima candidata (${cfg.candidateConfidence})",cfg.candidateConfidence.toString(),true)
+        val minArea=field("Area minima normalizzata (${cfg.minArea})",cfg.minArea.toString(),true)
+        val maxArea=field("Area massima normalizzata (${cfg.maxArea})",cfg.maxArea.toString(),true)
+        val minHeight=field("Altezza minima normalizzata (${cfg.minHeight})",cfg.minHeight.toString(),true)
+        val maxAspect=field("Rapporto larghezza/altezza massimo (${cfg.maxAspectRatio})",cfg.maxAspectRatio.toString(),true)
+        val retention=field("Mantenimento traccia persa, ms (${cfg.maxTrackAgeNs/1_000_000})",(cfg.maxTrackAgeNs/1_000_000).toString())
+        val confirmationHits=field("Osservazioni coerenti per confermare (${cfg.confirmationHits})",cfg.confirmationHits.toString())
+        val hysteresis=field("Isteresi linea (${cfg.hysteresis})",cfg.hysteresis.toString(),true)
+        val stableHits=field("Osservazioni stabili per lato (${cfg.stableSideHits})",cfg.stableSideHits.toString())
+        val interval=field("Intervallo massimo crossing, ms (${cfg.maxCrossingIntervalNs/1_000_000})",(cfg.maxCrossingIntervalNs/1_000_000).toString())
+        val torso=field("Percentuale stimata busto (${cfg.torsoPercent})",cfg.torsoPercent.toString(),true)
+        body.addView(TextView(this).apply { text="Punto di riferimento" })
+        val ref=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,AiReferenceMode.entries.map { it.name });setSelection(cfg.referenceMode.ordinal);body.addView(this) }
+        val sound=CheckBox(this).apply { text="Conferma sonora ON";isChecked=arrivalCueRouter.enabled;body.addView(this) }
+        val double=CheckBox(this).apply { text="Doppio bip per arrivo da verificare";isChecked=arrivalCueRouter.doubleBeepEnabled;body.addView(this) }
+        val volume=field("Volume relativo, 0–100",arrivalCueRouter.volumePercent.toString())
+        body.addView(Button(this).apply { text="PROVA BIP";setOnClickListener { playTestBeep() } })
+        AlertDialog.Builder(this).setTitle("PARAMETRI AI SPERIMENTALI").setView(ScrollView(this).apply { addView(body) })
+            .setNegativeButton("Annulla",null).setPositiveButton("Salva") { _,_ ->
+                runCatching {
+                    val next=AiTrackingConfig(
+                        createConfidence=create.text.toString().toFloat(),maintainConfidence=maintain.text.toString().toFloat(),candidateConfidence=candidate.text.toString().toFloat(),
+                        minArea=minArea.text.toString().toFloat(),maxArea=maxArea.text.toString().toFloat(),minHeight=minHeight.text.toString().toFloat(),maxAspectRatio=maxAspect.text.toString().toFloat(),
+                        maxTrackAgeNs=retention.text.toString().toLong()*1_000_000L,confirmationHits=confirmationHits.text.toString().toInt(),hysteresis=hysteresis.text.toString().toFloat(),stableSideHits=stableHits.text.toString().toInt(),
+                        maxCrossingIntervalNs=interval.text.toString().toLong()*1_000_000L,referenceMode=AiReferenceMode.entries[ref.selectedItemPosition],torsoPercent=torso.text.toString().toFloat())
+                    aiDetector.trackingConfig=next;arrivalCueRouter.enabled=sound.isChecked;arrivalCueRouter.doubleBeepEnabled=double.isChecked;arrivalCueRouter.volumePercent=volume.text.toString().toInt().coerceIn(0,100)
+                    preferences.edit().putString("aiCreateConfidence",next.createConfidence.toString()).putString("aiMaintainConfidence",next.maintainConfidence.toString())
+                        .putString("aiCandidateConfidence",next.candidateConfidence.toString()).putString("aiMinArea",next.minArea.toString()).putString("aiMaxArea",next.maxArea.toString()).putString("aiMinHeight",next.minHeight.toString())
+                        .putString("aiMaxAspect",next.maxAspectRatio.toString()).putLong("aiTrackRetentionMs",next.maxTrackAgeNs/1_000_000).putInt("aiConfirmationHits",next.confirmationHits).putString("aiHysteresis",next.hysteresis.toString()).putInt("aiStableSideHits",next.stableSideHits)
+                        .putLong("aiMaxCrossingIntervalMs",next.maxCrossingIntervalNs/1_000_000).putString("aiReferenceMode",next.referenceMode.name)
+                        .putString("aiTorsoPercent",next.torsoPercent.toString()).putBoolean("arrivalSoundEnabled",arrivalCueRouter.enabled).putBoolean("arrivalDoubleBeep",arrivalCueRouter.doubleBeepEnabled).putInt("arrivalSoundVolume",arrivalCueRouter.volumePercent).apply()
+                    status("Parametri AI salvati")
+                }.onFailure { Toast.makeText(this,"Parametri non validi: ${it.message}",Toast.LENGTH_LONG).show() }
+            }.show()
+    }
+    private fun playTestBeep() { if(::arrivalCueRouter.isInitialized) arrivalCueRouter.emit(SystemClock.elapsedRealtimeNanos(),ArrivalCue.CONFIRMED) }
 
     private fun parsePhotoOffsets(): List<Int> = photoOffsets.text.toString().split(',').mapNotNull { it.trim().toIntOrNull() }
         .filter { it in -1000..1000 }.distinct().take(9).ifEmpty { listOf(-300,-150,0,150,300) }
@@ -1920,6 +2042,10 @@ class MainActivity : ComponentActivity() {
             append("GC count=${runtimeStats["art.gc.gc-count"] ?: "n/d"} pause=${runtimeStats["art.gc.gc-time"] ?: "n/d"}ms | CaptureResult=${snapshot.captureResults} correlati=${snapshot.correlated} gapFrameNumberCorrelati=${snapshot.frameHoles} ringLockWait=${formatMillis(snapshot.ringWaitNs)} jpegBusy=$jpegBusy codaJPEG=${jpegExecutor.queue.size}\n")
             val motionStats=synchronized(statsLock) { stats(motionAnalysisNs) }
             append("Movimento analisi media=${motionStats?.let { formatMillis(it.mean) } ?: "n/d"} P95=${motionStats?.let { formatMillis(it.p95) } ?: "n/d"} max=${motionStats?.let { formatMillis(it.max) } ?: "n/d"} · candidati=${candidateEvents.get()} confermati=${confirmedEvents.get()} ambigui=${ambiguousEvents.get()} regioniScartate=${droppedMotionRegions.get()} · immagini richieste/ottenute=${imageRequests.get()}/${imagesObtained.get()} mancanti=${missingImages.get()}\n")
+            if(useAiPersonEngine) {
+                val ai=aiDetector.counters();val latest=synchronized(aiHistoryLock) { aiFrameHistory.lastOrNull() }
+                append("AI TFLite requested=${aiDetector.inferenceHz}/s completate=${ai.completed} (~${"%.2f".format(ai.completed/activeSec.coerceAtLeast(.001))}/s) mean=${formatMillis((ai.meanMs*1e6).toLong())} p95=${formatMillis((ai.p95Ms*1e6).toLong())} preprocessing=${"%.2f".format(ai.preprocessMeanMs)}ms model=${"%.2f".format(ai.modelMeanMs)}ms post=${"%.2f".format(ai.postprocessMeanMs)}ms tracking=${"%.2f".format(ai.trackingMeanMs)}ms scartiRate=${ai.skippedRate} occupato=${ai.skippedBusy} persone=${latest?.confirmedTrackCount ?: 0} candidate=${latest?.candidateCount ?: 0} duplicateSoppressi=${latest?.suppressedDuplicateCount ?: 0}\n")
+            }
             append("Coda JPEG: capacità=${JpegQueuePolicy.CAPACITY} (riserva accessorie=${JpegQueuePolicy.ACCESSORY_LIMIT}, ${JpegQueuePolicy.CENTRAL_RESERVE} slot centrali) occupazione=${jpegTaskSlots.inFlight()} massimo=${maxJpegDepth.get()} rifiutiCentro=${jpegRejectedCenter.get()} rifiutiAccessori=${jpegRejectedAccessory.get()} centraliFallite=${centerPhotoFailed.get()} accessorieFallite=${accessoryPhotoFailed.get()} attesaMedia=${if(jpegWaitSamples.get()>0) formatMillis(jpegWaitTotalNs.get().toDouble()/jpegWaitSamples.get()) else "n/d"} attesaMassima=${formatMillis(jpegWaitMaxNs.get())} JPEGriusati=${jpegReusedCount.get()} byteFrameProtetti=${protectedFrameBytes.get()}\n")
             val sessionEvents=synchronized(eventLock) { events.filter { it.sessionId==activeSessionId } }
             val central=sessionEvents.sumOf { e -> e.requests.count { it.offsetMs==0 && it.status==PhotoRequestStatus.SAVED } }
@@ -1992,6 +2118,42 @@ class MainActivity : ComponentActivity() {
             .put("eventsForReview",motionSessionEvents.count { it.source.classification==MotionClassification.UNCERTAIN })
             .put("jpegRequests",imageRequests.get()).put("jpegObtained",imagesObtained.get()).put("jpegMissing",missingImages.get())
             )
+        val aiCounters=aiDetector.counters();val aiConfig=aiDetector.trackingConfig
+        val aiFrames=org.json.JSONArray()
+        synchronized(aiHistoryLock) { aiFrameHistory.forEach { frame ->
+            val detections=org.json.JSONArray();frame.diagnostics.forEach { diag -> detections.put(org.json.JSONObject()
+                .put("classCategoryId",diag.detection.classId).put("confidence",diag.detection.confidence.toDouble())
+                .put("box",org.json.JSONArray(listOf(diag.detection.bounds.left,diag.detection.bounds.top,diag.detection.bounds.right,diag.detection.bounds.bottom)))
+                .put("disposition",diag.disposition.name).put("reason",diag.reason)) }
+            val people=org.json.JSONArray();frame.people.forEach { person -> people.put(org.json.JSONObject()
+                .put("trackId",person.trackId).put("confidence",person.confidence.toDouble()).put("state",person.state.name)
+                .put("predicted",person.predicted).put("box",org.json.JSONArray(listOf(person.bounds.left,person.bounds.top,person.bounds.right,person.bounds.bottom)))
+                .put("trajectory",org.json.JSONArray(person.trajectory.map { org.json.JSONArray(listOf(it.x,it.y)) }))) }
+            val crossings=org.json.JSONArray();frame.crossings.forEach { crossing -> crossings.put(org.json.JSONObject()
+                .put("eventId",crossing.eventId).put("trackId",crossing.trackId).put("direction",crossing.direction.name)
+                .put("timestampNs",crossing.timestampNs).put("firstTimestampNs",crossing.firstTimestampNs).put("secondTimestampNs",crossing.secondTimestampNs)
+                .put("distanceBefore",crossing.distanceBefore).put("distanceAfter",crossing.distanceAfter)
+                .put("point",org.json.JSONArray(listOf(crossing.crossingPoint.x,crossing.crossingPoint.y))).put("confidence",crossing.confidence.toDouble())
+                .put("uncertain",crossing.uncertain).put("uncertaintyReason",crossing.uncertaintyReason ?: org.json.JSONObject.NULL)) }
+            aiFrames.put(org.json.JSONObject().put("frameId",frame.frameId).put("sourceTimestampNs",frame.timestampNs)
+                .put("rawDetectionCount",frame.rawDetectionCount).put("candidateCount",frame.candidateCount).put("confirmedTrackCount",frame.confirmedTrackCount)
+                .put("lostTrackCount",frame.lostTrackCount).put("suppressedDuplicates",frame.suppressedDuplicateCount)
+                .put("preprocessMs",frame.preprocessMs).put("modelInferenceMs",frame.modelInferenceMs).put("postprocessMs",frame.postprocessMs).put("trackingMs",frame.trackingMs)
+                .put("detections",detections).put("people",people).put("crossings",crossings))
+        } }
+        root.put("ai",org.json.JSONObject().put("modelAsset",AiPersonDetector.MODEL_ASSET).put("backend","TFLite CPU; 2 threads")
+            .put("personOutputClassIndex",AiPersonDetector.PERSON_OUTPUT_CLASS_INDEX).put("personCocoCategoryId",AiPersonDetector.PERSON_COCO_CATEGORY_ID)
+            .put("input",org.json.JSONObject().put("shape",org.json.JSONArray(listOf(1,300,300,3))).put("type","UINT8"))
+            .put("requestedInferenceHz",aiDetector.inferenceHz).put("submitted",aiCounters.submitted).put("completed",aiCounters.completed)
+            .put("skippedRate",aiCounters.skippedRate).put("skippedBusy",aiCounters.skippedBusy).put("latencyMeanMs",aiCounters.meanMs).put("latencyP95Ms",aiCounters.p95Ms)
+            .put("preprocessMeanMs",aiCounters.preprocessMeanMs).put("modelMeanMs",aiCounters.modelMeanMs).put("postprocessMeanMs",aiCounters.postprocessMeanMs).put("trackingMeanMs",aiCounters.trackingMeanMs)
+            .put("error",aiCounters.error ?: org.json.JSONObject.NULL)
+            .put("trackingConfig",org.json.JSONObject().put("createConfidence",aiConfig.createConfidence).put("maintainConfidence",aiConfig.maintainConfidence)
+                .put("candidateConfidence",aiConfig.candidateConfidence).put("minArea",aiConfig.minArea).put("minHeight",aiConfig.minHeight)
+                .put("maxAspectRatio",aiConfig.maxAspectRatio).put("retentionMs",aiConfig.maxTrackAgeNs/1_000_000).put("hysteresis",aiConfig.hysteresis)
+                .put("maxCrossingIntervalMs",aiConfig.maxCrossingIntervalNs/1_000_000).put("referenceMode",aiConfig.referenceMode.name))
+            .put("soundEnabled",arrivalCueRouter.enabled).put("doubleBeepEnabled",arrivalCueRouter.doubleBeepEnabled).put("soundVolumePercent",arrivalCueRouter.volumePercent)
+            .put("frames",aiFrames))
         val array=root.getJSONArray("events")
         motionSessionEvents.forEach { e ->
             val photos=org.json.JSONArray();e.photos.forEach { p -> photos.put(org.json.JSONObject().put("offsetMs",p.offsetMs).put("frameId",p.frameId).put("frameTimestampNs",p.frameTimestampNs).put("requestedTimestampNs",p.requestedTimestampNs).put("effectiveOffsetMs",p.effectiveOffsetMs).put("errorMs",p.errorMs).put("jpegNs",p.jpegNs).put("file",p.file.name).put("jpegCompletedElapsedNs",p.jpegCompletedElapsedNs).put("diagnostic",p.diagnostic?.let(::diagnosticToJson) ?: org.json.JSONObject.NULL)) }
@@ -2099,6 +2261,6 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         recordCameraTransition("Activity.onDestroy")
         setForegroundKeepScreenOn(false)
-        savePersistentUiState();autoDetecting=false;aiDetector.close();cameraExecutor.shutdown();jpegExecutor.shutdown();photoScheduler.shutdown();eventIoExecutor.shutdown();super.onDestroy()
+        savePersistentUiState();autoDetecting=false;aiDetector.close();toneGenerator?.release();toneGenerator=null;cameraExecutor.shutdown();jpegExecutor.shutdown();photoScheduler.shutdown();eventIoExecutor.shutdown();super.onDestroy()
     }
 }

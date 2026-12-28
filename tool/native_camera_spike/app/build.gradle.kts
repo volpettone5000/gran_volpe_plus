@@ -10,8 +10,8 @@ android {
         applicationId = "it.granvolpe.nativecameraspike"
         minSdk = 23
         targetSdk = 35
-        versionCode = 13
-        versionName = "2.0-spike"
+        versionCode = 14
+        versionName = "2.1-spike"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {

@@ -127,3 +127,9 @@ Open items: the contracts are not yet implemented by an Android service; the spi
 ## AI engine boundary (2.0-spike)
 
 CameraX YUV sampling, LiteRT/TensorFlow Lite inference, and temporary person tracking remain native Kotlin. The current spike does not send frames to Dart or change the Flutter application. See [AI_ENGINE.md](AI_ENGINE.md) for the detector contract and limits.
+
+## Native crossing event payload (2.1-spike)
+
+`CrossingEventV1` is the proposed versioned boundary for a future Flutter bridge. It carries session/event IDs, source sensor timestamp and its domain, optional monotonic correlation/uncertainty, direction, normalized crossing point, temporary track IDs, classification, confidence, uncertainty reason, engine version and asynchronous photo references. A crossing event must be delivered before JPEG work finishes; later photo references arrive as separate events. The spike UI currently uses its existing local event/history/export path and has not been wired to Flutter or persisted into the race database. Event IDs are not athlete identities or bib numbers.
+
+The 2.1 AI tracker keeps geometry-only IDs for a short configurable interval, associates observations one-to-one and distinguishes current observations from predicted lost-track overlays. Predictions do not count as crossing evidence. A native event may be confirmed or require manual review; Flutter must preserve that distinction and must not infer identity or lap rules from it. Tests in the native module cover the pure tracking, direction, timing and audio-router logic; camera, audio hardware and real-person crossing still require device verification.

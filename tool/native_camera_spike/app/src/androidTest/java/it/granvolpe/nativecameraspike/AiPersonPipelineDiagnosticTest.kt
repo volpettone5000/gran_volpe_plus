@@ -27,7 +27,8 @@ class AiPersonPipelineDiagnosticTest {
 
     @Test fun dumpRawOutputsAndCompareRgbWithNv21ForProvidedSamples() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val dir = File(context.getExternalFilesDir(null), "ai-debug")
+        val sampleDir=InstrumentationRegistry.getArguments().getString("sampleDir","ai-debug")
+        val dir = File(context.getExternalFilesDir(null), sampleDir)
         val names = listOf("preview-02.png", "preview-10.png", "preview-14.png", "preview-24.png", "preview-26.png", "preview-06.png", "preview-08.png")
         val model = context.assets.open(AiPersonDetector.MODEL_ASSET).use { it.readBytes() }
         val mapped = ByteBuffer.allocateDirect(model.size).order(ByteOrder.nativeOrder()).put(model).apply { rewind() }
