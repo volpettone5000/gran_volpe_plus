@@ -21,3 +21,7 @@ For an already oriented 720×1280 image shown in a 720×1078 `FILL_CENTER` view,
 ## Export diagnostics
 
 Each frame photo diagnostic includes the direct and inverse normalized affine matrices, their domains, native/oriented/preview sizes, crop in normalized and pixel units, transformed preview and ROI corners, A/B in preview and analysis coordinates, the image-derived reachable preview bounds, and a 21×21 maximum round-trip error. Matrix values are not clipped in this section. Detector pixel-index conversion clips to the actual ImageProxy buffer.
+
+## AI preprocessing (2.0-spike)
+
+The AI sampler maps canonical PreviewView coordinates to native ImageProxy coordinates with the CameraX affine transform. It samples YUV_420_888 with plane row and pixel strides, letterboxes to 300x300, then removes padding from model boxes before returning normalized preview coordinates. Buffer rotation is not applied a second time. See [AI_ENGINE.md](AI_ENGINE.md).

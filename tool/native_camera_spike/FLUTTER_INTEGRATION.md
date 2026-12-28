@@ -123,3 +123,7 @@ After the core boundary stabilizes, create a local Flutter plugin package (for e
 
 Open items: the contracts are not yet implemented by an Android service; the spike remains monolithic; no Flutter bridge or tests exist; persistent diagnostic observation replay is implemented with bounded versioned storage but excludes raw pixels; session restoration remains open; Android permission and texture lifecycle need instrumentation tests; physical CameraX transform alignment and sensor-clock correlation need device validation; event uncertainty needs a documented calibrated estimate; Flutter passage persistence needs an explicit idempotent native-event reference design; and remote/multi-device synchronization remains unimplemented. These limits are intentional boundaries for the next migration steps, not claims that the main app has been integrated.
 
+
+## AI engine boundary (2.0-spike)
+
+CameraX YUV sampling, LiteRT/TensorFlow Lite inference, and temporary person tracking remain native Kotlin. The current spike does not send frames to Dart or change the Flutter application. See [AI_ENGINE.md](AI_ENGINE.md) for the detector contract and limits.

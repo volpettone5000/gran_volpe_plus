@@ -230,3 +230,7 @@ The 1.9.1 exports showed a repeatable preview-space ceiling at y=0.699366. `Imag
 New JVM regression checks pin the former field-matrix ceiling, the native-buffer rotation policy, the independent 720?1280-to-720?1078 `FILL_CENTER` reference, and synthetic crossings at 20%, 40%, 50%, 65%, 70%, 75%, 80%, 85%, and 87% in both directions. Per-photo JSON now has a structured `geometry` object with matrix domains, direct/inverse mappings, dimensions, crop, preview and ROI corners, A/B projections, reachable preview bounds, and grid round-trip error. See [COORDINATE_CONTRACT.md](COORDINATE_CONTRACT.md) for the canonical detector/AI coordinate contract. CameraX 1.6.2 is the version declared by this module.
 
 Release signing is explicitly bound to `%USERPROFILE%\.android\debug.keystore`, the existing 1.9.1 signer; the key remains outside Git. The packaged APK signer SHA-256 was compared with the previous published APK before replacement.
+
+## AI person engine (2.0-spike)
+
+The offline CPU model, setup, license, transform contract, benchmark status, and current limits are documented in [AI_ENGINE.md](AI_ENGINE.md). Mode F starts with AI PERSONE; use the MOTORE button to select CLASSICO. Hold MOTORE to choose 3, 5, 8, 10, or 15 inference requests per second. No Redmi performance result is claimed.

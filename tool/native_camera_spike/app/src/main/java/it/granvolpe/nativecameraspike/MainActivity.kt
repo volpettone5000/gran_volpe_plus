@@ -66,6 +66,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var previewFrame: FrameLayout
     private lateinit var appRoot: LinearLayout
     private lateinit var motionOverlay: MotionOverlayView
+    private lateinit var aiOverlay: AiPersonOverlayView
+    private lateinit var engineQuick: Button
+    private lateinit var aiDetector: AiPersonDetector
+    @Volatile private var useAiPersonEngine = true
     private lateinit var panel: TextView
     private lateinit var operatorStatus: TextView
     private lateinit var photoProfileQuick: Button
@@ -74,6 +78,8 @@ class MainActivity : ComponentActivity() {
     private lateinit var image: ImageView
     private lateinit var resolution: Spinner
     private lateinit var mode: Spinner
+    private lateinit var aiRateSpinner: Spinner
+    private var aiDesiredHz=8
     private lateinit var fps: Spinner
     private lateinit var offset: Spinner
     private lateinit var duration: Spinner
@@ -232,6 +238,8 @@ class MainActivity : ComponentActivity() {
     private var received = 0L; private var processed = 0L; private var completed = 0L; private var appDrops = 0L
     @Volatile private var active = false
     private var sessionStart = 0L; private var lastUi = 0L
+    private var aiBenchWindowStartNs=0L; private var aiBenchCameraFrames=0L
+    private var aiBenchPrevSubmitted=0L; private var aiBenchPrevCompleted=0L; private var aiBenchPrevRateSkipped=0L; private var aiBenchPrevBusySkipped=0L
     private var frozenDurationNs = 0L
     private var startProcessed = 0L
     private var frozenProcessed = 0L
@@ -267,7 +275,7 @@ class MainActivity : ComponentActivity() {
         android.util.Log.i("GranVolpeCamera",entry)
     }
 
-    override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); makeUi(); restoreOperatorConfig();configureDetectionProfileListener();loadEvents(); sessionState=SessionLifecycleState.READY;sessionLifecycle.ready(); if (hasPermission()) initializeCamera() else permission.launch(Manifest.permission.CAMERA) }
+    override fun onCreate(savedInstanceState: Bundle?) { super.onCreate(savedInstanceState); makeUi(); useAiPersonEngine=preferences.getBoolean("aiPersonEngine",true);engineQuick.text=if(useAiPersonEngine) "MOTORE\nAI PERSONE" else "MOTORE\nCLASSICO";aiOverlay.visibility=if(useAiPersonEngine) View.VISIBLE else View.GONE;motionOverlay.visibility=if(useAiPersonEngine) View.GONE else View.VISIBLE;aiDetector=AiPersonDetector(this,{ result -> runOnUiThread { if(useAiPersonEngine) { aiOverlay.update(result);operatorStatus.text="AI · ${result.people.size} persone · ${"%.0f".format(result.inferenceMs)} ms" } } },{ error -> runOnUiThread { if(useAiPersonEngine) operatorStatus.text="AI non disponibile · $error · seleziona CLASSICO" } }); restoreOperatorConfig();configureDetectionProfileListener();loadEvents(); sessionState=SessionLifecycleState.READY;sessionLifecycle.ready(); if (hasPermission()) initializeCamera() else permission.launch(Manifest.permission.CAMERA) }
     private fun hasPermission() = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
     private fun makeUi() {
@@ -294,6 +302,8 @@ class MainActivity : ComponentActivity() {
         }
         motionOverlay.visibility = View.GONE
         previewFrame.addView(motionOverlay, FrameLayout.LayoutParams(-1, -1))
+        aiOverlay=AiPersonOverlayView(this).apply { visibility=View.GONE }
+        previewFrame.addView(aiOverlay,FrameLayout.LayoutParams(-1,-1))
         root.addView(previewFrame, LinearLayout.LayoutParams(-1, dp(230)))
         operatorStatus = TextView(this).apply { textSize = 14f; text = "Pronto";maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END;setPadding(dp(8),dp(4),dp(8),dp(4)) }
         root.addView(operatorStatus)
@@ -304,7 +314,9 @@ class MainActivity : ComponentActivity() {
             AlertDialog.Builder(this@MainActivity).setTitle("PROFILO FOTOGRAFICO").setItems(labels.toTypedArray()) { _,which -> photoProfile.setSelection(which) }.show()
         } }
         overlayQuick=Button(this).apply { text="Overlay diagnostico: OFF";textSize=10f;setOnClickListener { diagnosticsToggle.isChecked=!diagnosticsToggle.isChecked } }
-        quickMotion.addView(cameraPositionQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(photoProfileQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(overlayQuick,LinearLayout.LayoutParams(0,dp(58),1f));root.addView(quickMotion)
+        engineQuick=Button(this).apply { text="MOTORE\nAI PERSONE";textSize=10f;setOnClickListener { if(!active) { useAiPersonEngine=!useAiPersonEngine;preferences.edit().putBoolean("aiPersonEngine",useAiPersonEngine).apply();text=if(useAiPersonEngine) "MOTORE\nAI PERSONE" else "MOTORE\nCLASSICO";aiOverlay.visibility=if(useAiPersonEngine) View.VISIBLE else View.GONE;motionOverlay.visibility=if(useAiPersonEngine) View.GONE else View.VISIBLE;operatorStatus.text=if(useAiPersonEngine) "AI · CPU · inizializzazione" else "Rilevatore classico" } } }
+        engineQuick.setOnLongClickListener { val rates=intArrayOf(3,5,8,10,15);val selected=rates.indexOf(aiDetector.inferenceHz).coerceAtLeast(0);AlertDialog.Builder(this).setTitle("FREQUENZA INFERENZA AI").setSingleChoiceItems(rates.map { "$it inferenze/s" }.toTypedArray(),selected) { dialog,which -> aiDetector.inferenceHz=rates[which];dialog.dismiss();Toast.makeText(this,"AI ${rates[which]} inferenze/s",Toast.LENGTH_SHORT).show() }.show();true }
+        quickMotion.addView(cameraPositionQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(photoProfileQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(engineQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(overlayQuick,LinearLayout.LayoutParams(0,dp(58),1f));root.addView(quickMotion)
         viewModeRow=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;visibility=View.GONE;gravity=android.view.Gravity.CENTER_VERTICAL }
         viewModeRow.addView(TextView(this).apply { text="VISUALIZZAZIONE";setPadding(dp(8),0,dp(8),0) })
         visualizationSpinner=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("NORMALE","TRACKING","MOVIMENTO","GEOMETRIA"));contentDescription="Modalità visualizzazione diagnostica" }
@@ -324,9 +336,17 @@ class MainActivity : ComponentActivity() {
         fun label(text: String) { acquisitionBody.addView(TextView(this).apply { this.text = text; textSize = 12f }) }
         fun spinner(items: List<String>): Spinner = Spinner(this).also { val a = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, items); it.adapter = a; acquisitionBody.addView(it) }
         label("Risoluzione richiesta"); resolution = spinner(listOf("640x480", "1280x720", "1920x1080")); resolution.setSelection(1)
-        label("Modalità"); mode = spinner(listOf("A — Stream puro", "B — Luminanza", "C — Buffer circolare", "D — Estrazione JPEG", "E — Stress cinque passaggi")); mode.setSelection(3)
+        label("Modalità"); mode = spinner(listOf("A — Stream puro", "B — Luminanza", "C — Buffer circolare", "D — Estrazione JPEG", "E — Stress cinque passaggi")); mode.setSelection(5)
         mode.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, listOf("A", "B", "C", "D", "E", "F — Rilevamento automatico movimento"))
-        mode.setSelection(3)
+        mode.setSelection(5)
+        label("Frequenza inferenza AI")
+        aiRateSpinner=spinner(listOf("3 inferenze/s","5 inferenze/s","8 inferenze/s","10 inferenze/s","15 inferenze/s"))
+        aiRateSpinner.setSelection(2)
+        aiRateSpinner.onItemSelectedListener=simpleSelection { index ->
+            aiDesiredHz=intArrayOf(3,5,8,10,15)[index.coerceIn(0,4)]
+            if(::aiDetector.isInitialized) aiDetector.inferenceHz=aiDesiredHz
+            if(!restoringOperatorConfig) preferences.edit().putInt("aiInferenceHz",aiDesiredHz).apply()
+        }
         label("Target FPS"); fps = spinner(listOf("Auto", "15 FPS fissi", "20 FPS fissi", "24 FPS fissi", "30 FPS fissi"))
         fps.onItemSelectedListener=simpleSelection { updateConfirmationTime() }
         label("Durata buffer (ms) / offset manuale (ms)"); duration = spinner(listOf("500 ms", "1000 ms", "2000 ms")); duration.setSelection(1);duration.onItemSelectedListener=simpleSelection { if(!restoringOperatorConfig)saveDetectionConfig() }; offset = spinner(listOf("0", "100", "250", "500", "1000"))
@@ -435,7 +455,8 @@ class MainActivity : ComponentActivity() {
         operationButtons.addView(retryCameraButton,LinearLayout.LayoutParams(0,dp(54),1f))
         mode.onItemSelectedListener=simpleSelection { selected ->
             val isMotion=selected==5
-            motionOverlay.visibility=if(isMotion) View.VISIBLE else View.GONE
+            motionOverlay.visibility=if(isMotion&&!useAiPersonEngine) View.VISIBLE else View.GONE
+            aiOverlay.visibility=if(isMotion&&useAiPersonEngine) View.VISIBLE else View.GONE
             motionControls.visibility=if(isMotion) View.VISIBLE else View.GONE
             quickMotion.visibility=if(isMotion) View.VISIBLE else View.GONE
             viewModeRow.visibility=if(isMotion) View.VISIBLE else View.GONE
@@ -447,7 +468,7 @@ class MainActivity : ComponentActivity() {
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window,false)
         if(buttons.childCount>2) buttons.removeViewAt(2)
         root.removeAllViews()
-        root.addView(TextView(this).apply { text="Gran Volpe Plus · Camera Lab 1.9.1";textSize=16f;setTypeface(typeface,android.graphics.Typeface.BOLD);setPadding(dp(10),dp(3),dp(10),dp(3)) },LinearLayout.LayoutParams(-1,dp(36)))
+        root.addView(TextView(this).apply { text="Gran Volpe Plus · Camera Lab 2.0";textSize=16f;setTypeface(typeface,android.graphics.Typeface.BOLD);setPadding(dp(10),dp(3),dp(10),dp(3)) },LinearLayout.LayoutParams(-1,dp(36)))
         root.addView(previewFrame,LinearLayout.LayoutParams(-1,0,1f))
         root.addView(operatorStatus,LinearLayout.LayoutParams(-1,dp(40)))
         root.addView(buttons,LinearLayout.LayoutParams(-1,dp(52)))
@@ -691,7 +712,8 @@ class MainActivity : ComponentActivity() {
     }
     private fun restoreOperatorConfig() {
         restoringOperatorConfig=true
-        mode.setSelection(preferences.getInt("mode",mode.selectedItemPosition).coerceIn(0,5))
+        mode.setSelection(preferences.getInt("mode",5).coerceIn(0,5))
+        aiRateSpinner.setSelection(listOf(3,5,8,10,15).indexOf(preferences.getInt("aiInferenceHz",8)).takeIf { it>=0 } ?: 2)
         resolution.setSelection(preferences.getInt("resolution",1).coerceIn(0,2))
         fps.setSelection(preferences.getInt("fps",0).coerceIn(0,fps.adapter.count-1))
         bufferType.setSelection(preferences.getInt("bufferType",bufferType.selectedItemPosition).coerceIn(0,bufferType.adapter.count-1))
@@ -746,6 +768,7 @@ class MainActivity : ComponentActivity() {
     private fun startCapture() {
         val provider = cameraProvider ?: return
         if (active) return
+        if(mode.selectedItemPosition==5 && useAiPersonEngine) aiDetector.reset()
         var validatedPreviewTransform:OutputTransform?=null
         if(mode.selectedItemPosition==5) {
             checkGeometryCompatibility()
@@ -892,6 +915,23 @@ class MainActivity : ComponentActivity() {
                     val imageTransform=imageProxyTransformFactory.getOutputTransform(proxy)
                     val coordinateMapper=CameraXFrameCoordinateMapper(previewTransform,imageTransform,
                         preview.width.coerceAtLeast(1),preview.height.coerceAtLeast(1),img.width,img.height)
+                    if(useAiPersonEngine) {
+                        if(aiBenchWindowStartNs==0L) aiBenchWindowStartNs=entered
+                        aiBenchCameraFrames++
+                        val benchElapsed=entered-aiBenchWindowStartNs
+                        if(benchElapsed>=1_000_000_000L) {
+                            val c=aiDetector.counters();val seconds=benchElapsed/1e9
+                            android.util.Log.i("GranVolpeBench","window cameraFps=${"%.2f".format(aiBenchCameraFrames/seconds)} inferenceSubmittedPerSec=${"%.2f".format((c.submitted-aiBenchPrevSubmitted)/seconds)} inferenceCompletedPerSec=${"%.2f".format((c.completed-aiBenchPrevCompleted)/seconds)} skippedRate=${c.skippedRate-aiBenchPrevRateSkipped} skippedBusy=${c.skippedBusy-aiBenchPrevBusySkipped} latencyMeanMs=${"%.2f".format(c.meanMs)} latencyP95Ms=${"%.2f".format(c.p95Ms)} error=${c.error ?: "none"}")
+                            aiBenchWindowStartNs=entered;aiBenchCameraFrames=0;aiBenchPrevSubmitted=c.submitted;aiBenchPrevCompleted=c.completed;aiBenchPrevRateSkipped=c.skippedRate;aiBenchPrevBusySkipped=c.skippedBusy
+                        }
+                        failureStage="ai_copy"
+                        val planes=img.planes
+                        aiDetector.submitPlanes(planes[0].buffer,planes[0].rowStride,planes[0].pixelStride,
+                            planes[1].buffer,planes[1].rowStride,planes[1].pixelStride,
+                            planes[2].buffer,planes[2].rowStride,planes[2].pixelStride,
+                            img.width,img.height,sensor,analyzerFrameId,coordinateMapper.normalizedPreviewToImage,
+                            preview.width.coerceAtLeast(1),preview.height.coerceAtLeast(1))
+                    } else {
                     val maskNow=SystemClock.elapsedRealtimeNanos();val includeMask=!minimumPerformanceMode && diagnosticViewMode==DiagnosticVisualMode.MOVIMENTO && maskNow-lastMaskBuildNs>=100_000_000L
                     if(includeMask) lastMaskBuildNs=maskNow
                     failureStage = "detector"
@@ -929,6 +969,7 @@ class MainActivity : ComponentActivity() {
                                 MotionReadiness.CONFIRMED -> if(result.events.any { it.classification==MotionClassification.SINGLE_PASS }) "Attraversamento geometrico confermato · identità da verificare" else "EVENTO DA VERIFICARE"
                             }
                         }
+                    }
                     }
                 }
                 if (activeMode in 2..5) {
@@ -1021,6 +1062,7 @@ class MainActivity : ComponentActivity() {
         captureFrameByTimestamp.clear(); captureTimestampOrder.clear(); deliveredSensorTimestamps.clear(); deliveredTimestampOrder.clear()
         frames.clear()
         sessionStart = SystemClock.elapsedRealtimeNanos(); frozenDurationNs = 0
+        aiBenchWindowStartNs=0L;aiBenchCameraFrames=0L;aiBenchPrevSubmitted=aiDetector.counters().submitted;aiBenchPrevCompleted=aiDetector.counters().completed;aiBenchPrevRateSkipped=aiDetector.counters().skippedRate;aiBenchPrevBusySkipped=aiDetector.counters().skippedBusy
         frozenProcessed = 0; stopRequestedElapsedNs = 0
         synchronized(statsLock) {
             received=0;processed=0;completed=0;appDrops=0;startProcessed=0
@@ -2057,6 +2099,6 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         recordCameraTransition("Activity.onDestroy")
         setForegroundKeepScreenOn(false)
-        savePersistentUiState();autoDetecting=false;cameraExecutor.shutdown();jpegExecutor.shutdown();photoScheduler.shutdown();eventIoExecutor.shutdown();super.onDestroy()
+        savePersistentUiState();autoDetecting=false;aiDetector.close();cameraExecutor.shutdown();jpegExecutor.shutdown();photoScheduler.shutdown();eventIoExecutor.shutdown();super.onDestroy()
     }
 }

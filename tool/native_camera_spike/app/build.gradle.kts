@@ -5,12 +5,13 @@ plugins {
 android {
     namespace = "it.granvolpe.nativecameraspike"
     compileSdk = 36
+    androidResources { noCompress += "tflite" }
     defaultConfig {
         applicationId = "it.granvolpe.nativecameraspike"
         minSdk = 23
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.9.2-spike"
+        versionCode = 13
+        versionName = "2.0-spike"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {
@@ -24,6 +25,10 @@ android {
         }
     }
     buildTypes {
+        debug {
+            // Keep instrumentation installs compatible with the field APK on the Redmi.
+            signingConfig = signingConfigs.getByName("spikeRelease")
+        }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
@@ -43,6 +48,8 @@ dependencies {
     implementation("androidx.camera:camera-camera2:$cameraX")
     implementation("androidx.camera:camera-lifecycle:$cameraX")
     implementation("androidx.camera:camera-view:$cameraX")
+    // TensorFlow Lite Interpreter API (Apache-2.0), LiteRT-compatible CPU baseline.
+    implementation("org.tensorflow:tensorflow-lite:2.17.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.5.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
