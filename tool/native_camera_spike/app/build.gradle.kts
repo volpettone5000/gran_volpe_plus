@@ -28,6 +28,8 @@ android {
         debug {
             // Keep instrumentation installs compatible with the field APK on the Redmi.
             signingConfig = signingConfigs.getByName("spikeRelease")
+            // Separate package for archive replay diagnostics; never replace the field release.
+            applicationIdSuffix = ".diagnostic"
         }
         release {
             isMinifyEnabled = true

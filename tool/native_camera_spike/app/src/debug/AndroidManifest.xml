@@ -4,5 +4,10 @@
             android:name=".AiDebugActivity"
             android:exported="true"
             android:theme="@android:style/Theme.Material.Light.NoActionBar" />
+        <activity
+            android:name=".ArchiveReplayDiagnosticActivity"
+            android:exported="true"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar"
+            android:label="Replay diagnostico 2.7" />
     </application>
 </manifest>
