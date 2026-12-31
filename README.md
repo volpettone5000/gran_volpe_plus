@@ -53,3 +53,7 @@ A few resources to get you started if this is your first Flutter project:
 For help getting started with Flutter development, view the
 [online documentation](https://docs.flutter.dev/), which offers tutorials,
 samples, guidance on mobile development, and a full API reference.
+
+## Camera Lab 2.4 replay and foot-reference experiment
+
+The stand-alone Android camera lab is at `tool/native_camera_spike`, release `2.4-spike` (versionCode 18). The real replay comparison of local Y segmentation, connected components, temporal median and MAD outlier filtering, plus MP4 diagnostics and Redmi results, is documented in [the 010.4.13 report](dist/mission-010.4.13-report.md) and [the 2.4 replay guide](tool/native_camera_spike/REPLAY_2.4.md). The optional bounded Y/RGB recorder and PC Gradle/JVM replay workflow are described in [REPLAY_2.3.1.md](tool/native_camera_spike/REPLAY_2.3.1.md).

@@ -183,24 +183,86 @@ class MotionCoreTest {
             }
         }
     }
-    @Test fun reportedRedmiTransformExposesRotationDomainMismatchAndIndependentReferenceReachesEightySevenPercent() {
+    @Test fun cameraXPixelAffineConvertsScaleAndTranslationIntoNormalizedDomains() {
         assertFalse("native ImageProxy plane coordinates must not be rotated by ImageProxyTransformFactory",FrameCoordinateContract.IMAGE_PROXY_TRANSFORM_USES_ROTATION_DEGREES)
-        // Values exported by both 1.9.1 field sessions. With a native-height
-        // denominator, inverse y=(1-.11814015)/1.2609419 ends at .69936597.
-        val old=AffineCoordinateTransform(.5625f,0f,0f,0f,1.2609419f,.11814015f)
-        val oldReachableBottom=(1f-old.translateY)/old.scaleY
-        assertEquals(.69936597f,oldReachableBottom,.000001f)
-        assertTrue(old.map(.5f,.70f).y==1f) // prior mapper clipped this to the native buffer edge
-
-        // Independent, already-oriented 720x1280 image in 720x1078 FILL_CENTER.
-        val scaleY=1078f/1280f
-        val translateY=101f/1280f
-        for(y in listOf(.05f,.10f,.25f,.50f,.65f,.70f,.75f,.80f,.85f,.90f,.95f)) {
-            val analysisY=translateY+scaleY*y
-            assertTrue("preview y=$y must be addressable",analysisY in 0f..1f)
-            assertEquals(y,(analysisY-translateY)/scaleY,.00001f)
+        val cameraXValues=floatArrayOf(0f,1f,159f,-1f,0f,720f,0f,0f,1f)
+        val map=normalizedAffineFromCameraXValues(cameraXValues,720,962,1280,720)
+        assertEquals(0f,map.scaleX,.00001f)
+        assertEquals(962f/1280f,map.skewX,.00001f)
+        assertEquals(159f/1280f,map.translateX,.00001f)
+        assertEquals(-1f,map.skewY,.00001f)
+        assertEquals(0f,map.scaleY,.00001f)
+        assertEquals(1f,map.translateY,.00001f)
+        for((x,y) in listOf(.1f to .2f,.4f to .5f,.9f to .9f)) {
+            val mapped=map.map(x,y)
+            assertEquals((962f*y+159f)/1280f,mapped.x,.00001f)
+            assertEquals(1f-x,mapped.y,.00001f)
         }
-        assertTrue("85% line must map inside image",translateY+scaleY*.85f<1f)
+    }
+    @Test fun cameraXAffineHandlesDecenteredCropAndDifferentAspectRatios() {
+        val decentered=normalizedAffineFromCameraXValues(floatArrayOf(0f,1f,220f,-1f,0f,720f,0f,0f,1f),720,962,1280,720)
+        assertEquals(220f/1280f,decentered.translateX,.00001f)
+        assertEquals(962f/1280f,decentered.skewX,.00001f)
+        val mixed=normalizedAffineFromCameraXValues(floatArrayOf(1.5f,.25f,10f,-.1f,.8f,8f,0f,0f,1f),720,840,1280,720)
+        assertEquals(1.5f*720f/1280f,mixed.scaleX,.00001f)
+        assertEquals(.25f*840f/1280f,mixed.skewX,.00001f)
+        assertEquals(10f/1280f,mixed.translateX,.00001f)
+        assertEquals(-.1f,mixed.skewY,.00001f)
+        assertEquals(.8f*840f/720f,mixed.scaleY,.00001f)
+        assertEquals(8f/720f,mixed.translateY,.00001f)
+        val corners=listOf(mixed.map(0f,0f),mixed.map(1f,0f),mixed.map(0f,1f),mixed.map(1f,1f))
+        assertEquals(4,corners.toSet().size)
+    }
+    @Test fun fillCenterMapperMapsViewportCropBackIntoAbsoluteYBufferOnce() {
+        val full=CameraXFrameCoordinateMapper(720,962,1280,720,ImageProxyPixelCrop(0,0,1280,720),90)
+        val cropped=CameraXFrameCoordinateMapper(720,962,1280,720,ImageProxyPixelCrop(159,0,1121,720),90)
+        for(map in listOf(full,cropped)) {
+            val line=map.previewToImage(.5f,.67f)
+            assertEquals((159f+962f*.67f)/1280f,line.x,.0001f)
+            assertEquals(.5f,line.y,.0001f)
+            val center=map.previewToImage(.5f,.5f)
+            assertEquals(.5f,center.x,.0001f);assertEquals(.5f,center.y,.0001f)
+            val restored=map.imageToPreview(line.x,line.y)
+            assertEquals(.5f,restored.x,.0001f);assertEquals(.67f,restored.y,.0001f)
+        }
+    }
+    @Test fun trackBoxSynchronizerDistinguishesCoincidentInterpolatedAndConfirmationBoxes() {
+        val first=TrackBoxSample(46,2152,100L,NormalizedZone(.2f,.3f,.4f,.7f))
+        val second=TrackBoxSample(46,2160,300L,NormalizedZone(.4f,.5f,.6f,.9f))
+        val exact=TrackBoxSynchronizer.at(46,100L,listOf(first,second))!!
+        assertEquals(TrackBoxOrigin.AI_OBSERVED,exact.origin)
+        assertEquals(listOf(2152L),exact.frameIds)
+        val middle=TrackBoxSynchronizer.at(46,200L,listOf(first,second))!!
+        assertEquals(TrackBoxOrigin.INTERPOLATED,middle.origin)
+        assertEquals(.3f,middle.box!!.left,.00001f);assertEquals(.4f,middle.box.top,.00001f)
+        assertEquals(.5f,middle.box.right,.00001f);assertEquals(.8f,middle.box.bottom,.00001f)
+        assertEquals(listOf(2152L,2160L),middle.frameIds)
+        val confirmation=TrackBoxSample(46,2170,500L,NormalizedZone(.5f,.6f,.7f,1f))
+        val stable=TrackBoxSynchronizer.at(46,200L,listOf(first,second,confirmation))!!
+        // A later tracker observation cannot mutate a previously captured event box.
+        assertEquals(middle,stable)
+        assertEquals(.3f,middle.box!!.left,.00001f);assertEquals(.4f,middle.box.top,.00001f)
+        assertEquals(.5f,middle.box.right,.00001f);assertEquals(.8f,middle.box.bottom,.00001f)
+        assertNull(TrackBoxSynchronizer.at(46,500L,listOf(first,second)))
+        assertNull(TrackBoxSynchronizer.at(46,200L,listOf(first,confirmation.copy(predicted=true))))
+        assertNull(TrackBoxSynchronizer.at(99,200L,listOf(first,second)))
+    }
+    @Test fun independentSyntheticScenePinsRotationCropAndRendererCrossingGeometry() {
+        for(rotation in listOf(0,90,180,270)) for(crop in listOf(NormalizedCrop(.1f,.1f,.9f,.9f),NormalizedCrop(.05f,.2f,.85f,.95f))) {
+            val geometry=CanonicalFrameGeometry(1280,720,rotation,720,962,crop)
+            for(y in listOf(.20f,.50f,.70f,.80f,.90f)) {
+                val a=NormalizedPoint(.02f,y)
+                val b=NormalizedPoint(.98f,y-.04f)
+                val pa=geometry.previewToAnalysis(a.x,a.y);val pb=geometry.previewToAnalysis(b.x,b.y)
+                val jpegA=geometry.analysisToJpeg(pa.x,pa.y);val jpegB=geometry.analysisToJpeg(pb.x,pb.y)
+                assertTrue("synthetic rotation=$rotation crop=$crop line y=$y",jpegA.x in 0f..1f && jpegA.y in 0f..1f && jpegB.x in 0f..1f && jpegB.y in 0f..1f)
+                val center=NormalizedPoint((a.x+b.x)/2,(a.y+b.y)/2)
+                val before=NormalizedPoint(center.x,center.y-.03f);val after=NormalizedPoint(center.x,center.y+.03f)
+                val crossing=FinishLineGeometry.intersection(FinishLine(a,b),before,after)
+                assertNotNull("renderer/crossing share finite segment rotation=$rotation y=$y",crossing)
+                assertTrue("crossing is on configured line",kotlin.math.abs(crossing!!.point.y-(center.y-.02f))<.045f)
+            }
+        }
     }
     @Test fun syntheticGeometricCrossingsCoverRequestedHeightsAndBothDirections() {
         for(y in listOf(.20f,.40f,.50f,.65f,.70f,.75f,.80f,.85f,.87f)) {

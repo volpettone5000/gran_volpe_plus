@@ -238,3 +238,14 @@ The offline CPU model, setup, license, transform contract, benchmark status, and
 ## Native camera 2.1-spike
 
 The isolated Android experiment now includes the offline TFLite person engine, geometric multi-person tracking, directed finish-line crossing, local arrival cues, event-photo scheduling and JSON/ZIP diagnostics. It remains separate from Flutter and the race database: native events provide timestamp, direction, track and photo references for a future bridge. See `tool/native_camera_spike/AI_ENGINE.md`, `FLUTTER_INTEGRATION.md` and `COORDINATE_CONTRACT.md` for limits and the quick field protocol. Version 2.1 is experimental; field crossing accuracy still requires an operator-run trial.
+
+## Camera Lab 2.2-spike
+
+Il modulo Android stand-alone e' `tool/native_camera_spike` e usa versionName 2.2-spike / versionCode 15. La preview mantiene disponibile la modifica del traguardo anche con il motore AI. Consultare AI_ENGINE.md e dist/mission-010.4.11-report.md per limiti e prove eseguite.
+
+## Camera Lab 2.3-spike
+
+Release identity: versionName `2.3-spike`, versionCode `16`. The version keeps the Camera Lab 2.2 operator layout and adds advanced diagnostic controls for global one-to-one assignment, sparse Y-plane visual association, and tentative-history crossing recovery. Visual association is experimental and off by default; it contributes only to track association and never creates a crossing. Tentative-history recovery is off by default because real-export replay increased crossings. See `HYBRID_TRACKING_REPLAY.md`, `AI_ENGINE.md`, and `dist/mission-010.4.12-report.md` for replay commands, field evidence, and limits.
+## Camera Lab 2.4-spike
+
+Release identity: versionName `2.4-spike`, versionCode `18`. The operator screen has a compact quick selector for BOTTOM_CENTER, LOWER_BODY, and TORSO_ESTIMATE. Offline replay compares local Y edges, connected components, temporal medians, and MAD outlier filtering on seven real events. The proposals remain offline and do not alter crossing decisions. Replay measurements, the MP4 comparison, Redmi static-scene benchmark, and release artifacts are recorded in `REPLAY_2.4.md` and `dist/mission-010.4.13-report.md`.

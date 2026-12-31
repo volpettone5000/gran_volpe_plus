@@ -106,8 +106,9 @@ class MotionOverlayView(context: Context, private val changed: (MotionConfig) ->
                     val dx=bx-ax;val dy=by-ay;val lengthSquared=(dx*dx+dy*dy).coerceAtLeast(1f)
                     val t=(((event.x-ax)*dx+(event.y-ay)*dy)/lengthSquared).coerceIn(0f,1f)
                     val distance=kotlin.math.hypot((event.x-(ax+t*dx)).toDouble(),(event.y-(ay+t*dy)).toDouble())
-                    if(min(da,db)<dp(30)) { draggingEndpoint=if(da<db) 1 else 2;lineDragOriginal=line;return true }
-                    if(distance<dp(22)) { draggingEndpoint=3;lineDragOriginal=line;return true }
+                    // 48dp diameter touch target, independent of the visible endpoint marker.
+                    if(min(da,db)<dp(24)) { draggingEndpoint=if(da<db) 1 else 2;lineDragOriginal=line;return true }
+                    if(distance<dp(24)) { draggingEndpoint=3;lineDragOriginal=line;return true }
                 }
                 if(lineEditMode) {
                     val p=NormalizedPoint((event.x/width.coerceAtLeast(1)).coerceIn(0f,1f),(event.y/height.coerceAtLeast(1)).coerceIn(0f,1f))

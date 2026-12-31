@@ -17,17 +17,10 @@ class AiPersonOverlayView(context: Context) : View(context) {
     private val box = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 3f }
     private val label = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL; textSize = 30f; color = Color.WHITE }
     private val trail = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth=3f }
-    private val linePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style=Paint.Style.STROKE;strokeWidth=5f;color=Color.WHITE }
     private val marker = Paint(Paint.ANTI_ALIAS_FLAG).apply { style=Paint.Style.FILL }
     fun update(value: AiFrameResult) { frame = value;if(value.crossings.isNotEmpty()){crossingFeedback=value.crossings;crossingFeedbackAtMs=android.os.SystemClock.elapsedRealtime()};postInvalidateOnAnimation() }
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val finish=finishLine
-        val ax=finish.a.x*width;val ay=finish.a.y*height;val bx=finish.b.x*width;val by=finish.b.y*height
-        canvas.drawLine(ax,ay,bx,by,linePaint);canvas.drawCircle(ax,ay,8f,linePaint);canvas.drawCircle(bx,by,8f,linePaint)
-        val nx=-(by-ay);val ny=bx-ax;val norm=kotlin.math.hypot(nx.toDouble(),ny.toDouble()).toFloat().coerceAtLeast(1f)
-        val mx=(ax+bx)/2f;val my=(ay+by)/2f;val ex=mx+nx/norm*width*.09f*finish.validSide;val ey=my+ny/norm*width*.09f*finish.validSide
-        canvas.drawLine(mx,my,ex,ey,linePaint)
         frame?.people?.forEach { person ->
             val bounds=person.bounds
             val left=bounds.left*width;val top=bounds.top*height;val right=bounds.right*width;val bottom=bounds.bottom*height

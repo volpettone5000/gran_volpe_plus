@@ -1,1 +1,9 @@
 -keep class androidx.camera.** { *; }
+-keep class androidx.work.** { *; }
+-keep class androidx.startup.** { *; }
+-keep class com.google.mediapipe.** { *; }
+-keep interface com.google.mediapipe.** { *; }
+-keep class com.google.common.flogger.** { *; }
+-keep class com.google.protobuf.** { *; }
+-dontwarn com.google.ai.edge.litertlm.**
+-dontwarn com.google.mediapipe.proto.**

@@ -15,6 +15,49 @@ class AiTrackingCoreTest {
         return c.update(listOf(det(bottom=.62f)),start+300_000_000L,horizontal).crossings.single()
     }
 
+    @Test fun byteTrackWeakDetectionContinuesConfirmedTrackButCannotCreateOne() {
+        val c=core(AiTrackingConfig(byteTrackTwoStageEnabled=true,maxCrossingIntervalNs=2_000_000_000L))
+        val first=c.update(listOf(det(.45f,.40f,.92f)),1_000_000_000L,horizontal)
+        val id=first.observations.single().trackId
+        val weak=c.update(listOf(det(.45f,.41f,.27f)),1_100_000_000L,horizontal)
+        assertEquals(id,weak.observations.single().trackId)
+        assertEquals(AiDetectionDisposition.WEAK_ASSOCIATED,weak.diagnostics.single().disposition)
+        val isolated=core(AiTrackingConfig(byteTrackTwoStageEnabled=true)).update(listOf(det(.45f,.40f,.27f)),1_000_000_000L,horizontal)
+        assertTrue(isolated.observations.isEmpty())
+        assertEquals(AiDetectionDisposition.REJECTED_CONFIDENCE,isolated.diagnostics.single().disposition)
+    }
+
+    @Test fun lostConfirmedTrackCanBeReassociatedWithoutLosingItsLogicalId() {
+        val c=core(AiTrackingConfig(lostTrackReassociationEnabled=true,maxTrackAgeNs=700_000_000L,maxReassociationAgeNs=1_500_000_000L))
+        val first=c.update(listOf(det(.40f,.42f,.92f)),1_000_000_000L,horizontal)
+        val id=first.observations.single().trackId
+        c.update(emptyList(),1_750_000_000L,horizontal)
+        val recovered=c.update(listOf(det(.405f,.425f,.74f)),1_850_000_000L,horizontal)
+        assertEquals(id,recovered.observations.single().trackId)
+        assertEquals(1,recovered.reassociatedCount)
+        assertEquals(AiDetectionDisposition.REASSOCIATED,recovered.diagnostics.single().disposition)
+    }
+
+    @Test fun identityContinuityGuardRejectsAbruptOppositeVelocityAssignment() {
+        val c=core(AiTrackingConfig(globalAssignmentEnabled=true,identityContinuityGuardEnabled=true,maxCrossingIntervalNs=2_000_000_000L))
+        val first=c.update(listOf(det(.45f,.40f,.92f)),1_000_000_000L,horizontal).observations.single().trackId
+        val second=c.update(listOf(det(.55f,.40f,.90f)),1_100_000_000L,horizontal).observations.single().trackId
+        assertEquals(first,second)
+        val reversal=c.update(listOf(det(.35f,.40f,.90f)),1_200_000_000L,horizontal)
+        assertNotEquals("opposite-direction jump must not inherit the previous identity",first,reversal.observations.first { !it.predicted }.trackId)
+    }
+
+    @Test fun edgeAdaptiveConfirmationUsesObservedCrossingAndMarksItUncertain() {
+        val edge=FinishLine(NormalizedPoint(.1f,.90f),NormalizedPoint(.9f,.90f),1)
+        val c=core(AiTrackingConfig(edgeAdaptiveConfirmationEnabled=true,edgeAdaptiveStartY=.82f,edgeAdaptiveMinimumHits=4,
+            edgeAdaptiveMinimumSpanNs=250_000_000L,maxCrossingIntervalNs=2_000_000_000L))
+        step(c,1_000_000_000L,.82f,line=edge);step(c,1_100_000_000L,.84f,line=edge);step(c,1_200_000_000L,.86f,line=edge)
+        val result=step(c,1_300_000_000L,.94f,line=edge)
+        assertEquals(1,result.crossings.size)
+        assertTrue(result.crossings.single().uncertain)
+        assertTrue(result.crossings.single().uncertaintyReason!!.contains("edge_adaptive"))
+    }
+
     @Test fun stationaryPersonCanBeConfirmedWithoutMotionDetector() {
         val c=core();repeat(4){step(c,1_000_000_000L+it*180_000_000L,.4f)}
         assertEquals(1,c.update(listOf(det(bottom=.4f)),1_800_000_000L,horizontal).confirmedCount)
@@ -26,6 +69,19 @@ class AiTrackingCoreTest {
     @Test fun persistentModerateDetectionPromotesAfterCoherentHits() {
         val c=core();repeat(3){c.update(listOf(det(bottom=.4f,confidence=.48f)),1_000_000_000L+it*100_000_000L,horizontal)}
         assertEquals(1,c.update(listOf(det(bottom=.4f,confidence=.48f)),1_300_000_000L,horizontal).confirmedCount)
+    }
+    @Test fun confirmationReplaysRealPreconfirmationEvidenceAndKeepsSourceCrossingTime() {
+        val c=core(AiTrackingConfig(confirmationHits=3,maxCrossingIntervalNs=2_000_000_000L,replayTentativeHistory=true))
+        step(c,1_000_000_000L,.39f,confidence=.48f);step(c,1_100_000_000L,.40f,confidence=.48f)
+        assertTrue(step(c,1_200_000_000L,.61f,confidence=.48f).crossings.isEmpty())
+        val crossing=step(c,1_300_000_000L,.62f,confidence=.48f).crossings.single()
+        assertTrue(crossing.timestampNs in 1_100_000_000L..1_200_000_000L)
+        assertEquals(1_300_000_000L,crossing.confirmedTimestampNs)
+        assertTrue(crossing.uncertain)
+    }
+    @Test fun lateConfirmationCannotInventCrossingForPersonFirstSeenPastLine() {
+        val c=core(AiTrackingConfig(confirmationHits=3))
+        repeat(5) { assertTrue(step(c,1_000_000_000L+it*100_000_000L,.62f,confidence=.48f).crossings.isEmpty()) }
     }
     @Test fun isolatedWeakDetectionCannotCreateTrack() {
         val f=core().update(listOf(det(bottom=.4f,confidence=.25f)),1_000_000_000L,horizontal)
@@ -117,6 +173,14 @@ class AiTrackingCoreTest {
         val f=c.update(listOf(det(x=.28f,bottom=.62f),det(x=.72f,bottom=.62f)),1_300_000_000L,horizontal)
         assertEquals(2,f.crossings.map { it.trackId }.distinct().size)
     }
+    @Test fun closeIndependentTracksWithDistinctCrossingPointsAreNotMerged() {
+        val c=core();val line=FinishLine(NormalizedPoint(.05f,.5f),NormalizedPoint(.95f,.5f),1)
+        c.update(listOf(det(x=.48f,bottom=.39f,w=.12f),det(x=.55f,bottom=.39f,w=.12f)),1_000_000_000L,line)
+        c.update(listOf(det(x=.48f,bottom=.40f,w=.12f),det(x=.55f,bottom=.40f,w=.12f)),1_100_000_000L,line)
+        c.update(listOf(det(x=.48f,bottom=.61f,w=.12f),det(x=.55f,bottom=.61f,w=.12f)),1_200_000_000L,line)
+        val events=c.update(listOf(det(x=.48f,bottom=.62f,w=.12f),det(x=.55f,bottom=.62f,w=.12f)),1_300_000_000L,line).crossings
+        assertEquals(2,events.size);assertEquals(2,events.map { it.trackId }.distinct().size)
+    }
     @Test fun predictionsAreNotEmittedAsObservationsOrCrossings() {
         val c=core();step(c,1_000_000_000L,.39f);step(c,1_100_000_000L,.4f)
         val lost=c.update(emptyList(),1_300_000_000L,horizontal)
@@ -137,6 +201,30 @@ class AiTrackingCoreTest {
     @Test fun referenceLowerBodyUsesEightyFivePercentHeight() {
         val c=core(AiTrackingConfig(referenceMode=AiReferenceMode.LOWER_BODY));val f=step(c,1_000_000_000L,.43f)
         val b=f.observations.single().bounds;assertEquals(b.top+(b.bottom-b.top)*.85f,f.observations.single().trajectory.single().y,.0001f)
+    }
+    @Test fun abruptBoxScaleAndBottomJumpCannotCreateCrossingEvidence() {
+        val c=core();step(c,1_000_000_000L,.39f);step(c,1_100_000_000L,.40f)
+        val frame=c.update(listOf(det(bottom=.68f,h=.65f)),1_200_000_000L,horizontal)
+        assertTrue(frame.crossings.isEmpty())
+        assertEquals(AiDetectionDisposition.REFERENCE_OUTLIER_HELD,frame.diagnostics.single().disposition)
+        assertEquals(.40f,frame.observations.single().stableReference!!.y,.0001f)
+        assertTrue(frame.observations.single().referenceAnomaly!!.contains("box_height_jump_ratio"))
+    }
+    @Test fun largeReferenceJumpIsHeldEvenWhenHistoricalMedianDilutesScaleRatio() {
+        val config=AiTrackingConfig(referenceMode=AiReferenceMode.TORSO_ESTIMATE,torsoPercent=.8f,maxCrossingIntervalNs=2_000_000_000L,tightReferenceOutlierGuardEnabled=true)
+        val c=core(config);val stable=AiPersonDetection(NormalizedZone(.37f,0f,.53f,.5f),.9f,1)
+        repeat(3){c.update(listOf(stable),1_000_000_000L+it*100_000_000L,horizontal)}
+        val jump=c.update(listOf(AiPersonDetection(NormalizedZone(.37f,.15f,.53f,1f),.9f,1)),1_366_000_000L,horizontal)
+        assertTrue(jump.crossings.isEmpty())
+        assertEquals(AiDetectionDisposition.REFERENCE_OUTLIER_HELD,jump.diagnostics.single().disposition)
+        assertEquals(.4f,jump.observations.single().stableReference!!.y,.0001f)
+    }
+    @Test fun stableBoxScaleCanResumeAfterOneRejectedReferenceOutlier() {
+        val c=core();step(c,1_000_000_000L,.39f);step(c,1_100_000_000L,.40f)
+        c.update(listOf(det(bottom=.68f,h=.65f)),1_200_000_000L,horizontal)
+        val resumed=step(c,1_300_000_000L,.41f)
+        assertNull(resumed.observations.single().referenceAnomaly)
+        assertEquals(.41f,resumed.observations.single().stableReference!!.y,.0001f)
     }
     @Test fun moderateAndWeakThresholdsAreOrderedAndConfigurable() {
         val c=core(AiTrackingConfig(createConfidence=.7f,maintainConfidence=.4f,candidateConfidence=.15f))

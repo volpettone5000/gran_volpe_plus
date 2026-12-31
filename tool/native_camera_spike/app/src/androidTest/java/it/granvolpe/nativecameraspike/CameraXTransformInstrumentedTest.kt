@@ -1,8 +1,5 @@
 package it.granvolpe.nativecameraspike
 
-import android.graphics.Matrix
-import android.util.Size
-import androidx.camera.view.transform.OutputTransform
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
 import org.junit.Test
@@ -13,10 +10,8 @@ import org.junit.runner.RunWith
 class CameraXTransformInstrumentedTest {
     @Test fun cameraXCoordinateTransformMapsPreviewToImageAndBack() {
         val previewWidth=720;val previewHeight=840;val imageWidth=1280;val imageHeight=720
-        val previewOutput=OutputTransform(Matrix(),Size(previewWidth,previewHeight))
-        val imageMatrix=Matrix().apply { setScale(1.5f,.8f);postTranslate(10f,8f) }
-        val imageOutput=OutputTransform(imageMatrix,Size(previewWidth,previewHeight))
-        val mapper=CameraXFrameCoordinateMapper(previewOutput,imageOutput,previewWidth,previewHeight,imageWidth,imageHeight)
+        val mapper=CameraXFrameCoordinateMapper(previewWidth,previewHeight,imageWidth,imageHeight,
+            ImageProxyPixelCrop(159,0,1121,720),90)
         for((x,y) in listOf(.2f to .2f,.5f to .5f,.8f to .7f)) {
             val official=mapper.previewToImage(x,y)
             val affine=mapper.normalizedPreviewToImage.map(x,y)

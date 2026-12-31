@@ -8,10 +8,10 @@ android {
     androidResources { noCompress += "tflite" }
     defaultConfig {
         applicationId = "it.granvolpe.nativecameraspike"
-        minSdk = 23
+        minSdk = 28
         targetSdk = 35
-        versionCode = 14
-        versionName = "2.1-spike"
+        versionCode = 29
+        versionName = "2.7-spike"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     signingConfigs {
@@ -50,7 +50,36 @@ dependencies {
     implementation("androidx.camera:camera-view:$cameraX")
     // TensorFlow Lite Interpreter API (Apache-2.0), LiteRT-compatible CPU baseline.
     implementation("org.tensorflow:tensorflow-lite:2.17.0")
+    // MediaPipe Tasks ObjectDetector decodes EfficientDet-Lite0's raw anchor tensors locally.
+    implementation("com.google.mediapipe:tasks-vision:1.5.0")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test:runner:1.5.2")
     androidTestImplementation("androidx.test.ext:junit:1.2.1")
+}
+
+tasks.register<JavaExec>("replayLab") {
+    group = "verification"
+    description = "Run offline replay variants and generate Markdown/JSON/CSV/PPM diagnostics."
+    dependsOn("testDebugUnitTest")
+    mainClass.set("it.granvolpe.nativecameraspike.ReplayLabCli")
+    classpath = files(
+        layout.buildDirectory.dir("intermediates/built_in_kotlinc/debugUnitTest/compileDebugUnitTestKotlin/classes"),
+        layout.buildDirectory.dir("intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes"),
+        layout.buildDirectory.dir("intermediates/javac/debugUnitTest/compileDebugUnitTestJavaWithJavac/classes"),
+        layout.buildDirectory.dir("intermediates/javac/debug/compileDebugJavaWithJavac/classes"),
+        configurations.getByName("debugUnitTestRuntimeClasspath")
+    )
+    doFirst {
+        val archive = project.findProperty("replayArchive")?.toString()
+            ?: error("Pass -PreplayArchive=C:/path/to/GranVolpePlus_..._REPLAY.zip")
+        args("--archive", archive, "--out", project.findProperty("replayOut")?.toString()
+            ?: file("build/replay-report").absolutePath,
+            "--from", project.findProperty("replayFromSeconds")?.toString() ?: "0",
+            "--to", project.findProperty("replayToSeconds")?.toString() ?: "1.0e9")
+        project.findProperty("replayLineSweep")?.toString()?.let { args("--line-sweep", it) }
+        project.findProperty("replayMatrixFile")?.toString()?.let { args("--matrix-file", it) }
+        listOf("replayBase" to "base", "replayGlobal" to "global", "replayVisual" to "visual",
+            "replayTight" to "tight", "replayHistory" to "history", "replayGroundTruth" to "groundTruth")
+            .forEach { (property, argument) -> project.findProperty(property)?.toString()?.let { args("--$argument", it) } }
+    }
 }

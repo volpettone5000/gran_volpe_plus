@@ -1,4 +1,4 @@
-﻿package it.granvolpe.nativecameraspike
+package it.granvolpe.nativecameraspike
 
 import android.app.AlertDialog
 import android.Manifest
@@ -42,9 +42,12 @@ import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
 import androidx.camera.view.transform.ImageProxyTransformFactory
+import androidx.camera.view.transform.CoordinateTransform
 import androidx.camera.view.transform.OutputTransform
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.util.zip.ZipEntry
@@ -81,6 +84,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var photoProfileQuick: Button
     private lateinit var overlayQuick: Button
     private lateinit var cameraPositionQuick: Button
+    private lateinit var referenceQuick: Button
     private lateinit var image: ImageView
     private lateinit var resolution: Spinner
     private lateinit var mode: Spinner
@@ -101,6 +105,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var resultActions: LinearLayout
     private lateinit var operationButtons: LinearLayout
     private lateinit var captureButtons: LinearLayout
+    private lateinit var trialPresetButton:Button
     private lateinit var retryCameraButton: Button
     private lateinit var photoOffsets: EditText
     private lateinit var photoProfile: Spinner
@@ -128,6 +133,7 @@ class MainActivity : ComponentActivity() {
     private val eventIoExecutor = Executors.newSingleThreadExecutor()
     private val eventSavePending = AtomicBoolean(false)
     private val eventSaveDirty = AtomicBoolean(false)
+    private val diagnosticYCaptureNextSession = AtomicBoolean(false)
     private val photoSlots = BoundedRequestGate(30)
     private val jpegTaskSlots = BoundedRequestGate(JpegQueuePolicy.CAPACITY)
     private val accessoryJpegSlots = BoundedRequestGate(JpegQueuePolicy.ACCESSORY_LIMIT)
@@ -138,6 +144,7 @@ class MainActivity : ComponentActivity() {
     private val eventLock = Any()
     private val events = ArrayList<StoredMotionEvent>()
     private val eventSequence = AtomicLong()
+    private val arrivalFeedbackGeneration = AtomicLong()
     @Volatile private var sessionStartEventSequence=0L
     private val candidateEvents = AtomicLong(); private val confirmedEvents = AtomicLong(); private val ambiguousEvents = AtomicLong()
     private val uncertainEvents = AtomicLong(); private val singleEvents = AtomicLong()
@@ -197,6 +204,13 @@ class MainActivity : ComponentActivity() {
     private var applyingDetectionProfile=false
     private var savedGeometrySignature:String?=null
     private val preferences by lazy { getSharedPreferences("finish-line-config-v2",Context.MODE_PRIVATE) }
+    @Volatile private var configuredReplayDurationSeconds=0
+    @Volatile private var recordReplayRgbInputs=false
+    @Volatile private var recordReplayColorFrames=false
+    @Volatile private var replayColorFps=15
+    @Volatile private var replayRecorder:ContinuousReplayRecorder?=null
+    private val trialPresetState by lazy { getSharedPreferences("camera-trial-preset-v1",Context.MODE_PRIVATE) }
+    @Volatile private var replayDurationRemainingSeconds=0
     private val encodedPhotos = ConcurrentHashMap<Long, StoredEncoding>()
     private data class StoredEncoding(val file: File, val jpegNs: Long)
     private data class StoredPhoto(
@@ -210,12 +224,14 @@ class MainActivity : ComponentActivity() {
         var status: PhotoRequestStatus = PhotoRequestStatus.WAITING, var reason: PhotoFailureReason? = null,
         var jpegNs: Long? = null, var reused: Boolean = false
     )
+    private data class TrialExportProgress(val dialog:AlertDialog,val message:TextView,val bar:ProgressBar)
     private data class StoredMotionEvent(
         val sequence: Long, val source: MotionEvent, val relativeNs: Long, val kind: String,
         val direction: MotionDirection, val intensity: Double, val regionCount: Int, val ambiguous: Boolean,
         val photos: MutableList<StoredPhoto> = mutableListOf(), val requests: MutableList<StoredPhotoRequest> = mutableListOf(), var missing: Int = 0,
         val photoProfile: String = "STANDARD",val confirmationTimestampNs:Long=source.secondFrameTimestampNs,
-        var arrivalRank:Int=0,var orderUncertain:Boolean=false,val sessionId:String="legacy",val sessionStartedUtcMs:Long=0
+        var arrivalRank:Int=0,var orderUncertain:Boolean=false,val sessionId:String="legacy",val sessionStartedUtcMs:Long=0,
+        val crossingId:String?=null
     )
     private data class AutoPhotoTask(val event: StoredMotionEvent, val request: StoredPhotoRequest, val lease: FrameLease, val requestedAt: Long)
     private data class PrioritizedJpegTask(val priority: Int, val sequence: Long, val enqueuedNs: Long, val action: () -> Unit, val release: () -> Unit, val waited: (Long) -> Unit) : Runnable, Comparable<PrioritizedJpegTask> {
@@ -253,6 +269,7 @@ class MainActivity : ComponentActivity() {
     @Volatile private var finalSessionSnapshot:FrozenSessionSnapshot?=null
     @Volatile private var lastExportUri: Uri? = null
     @Volatile private var lastExportMime: String? = null
+    @Volatile private var lastExportSizeBytes=0L
     @Volatile private var stopRequestedElapsedNs = 0L
     @Volatile private var lastLumaMean = Double.NaN
     private var actualSize = "—"; private var previewSize = "—"; private var requestedFps = "Auto"; private var fpsRanges = "—"; private var timestampSource = "—"
@@ -262,6 +279,7 @@ class MainActivity : ComponentActivity() {
     private var cameraProvider: ProcessCameraProvider? = null
     @Volatile private var previewOutputTransform:OutputTransform?=null
     @Volatile private var sessionPreviewOutputTransform:OutputTransform?=null
+    @Volatile private var sessionPreviewTransformReady=false
     // The Y plane is consumed in ImageProxy buffer coordinates (native width/height).
     // Keep the OutputTransform in that same unrotated coordinate system; rotation is
     // already represented by PreviewView's transform and must not be applied twice.
@@ -285,10 +303,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         makeUi()
+        trialPresetButton.text=if(trialPresetState.getBoolean("active",false)) "AI\nATTIVO" else "COLLAUDO AI"
         useAiPersonEngine=preferences.getBoolean("aiPersonEngine",true)
         engineQuick.text=if(useAiPersonEngine) "MOTORE\nAI PERSONE" else "MOTORE\nCLASSICO"
+        if(::referenceQuick.isInitialized) referenceQuick.text=quickReferenceLabel(runCatching { AiReferenceMode.valueOf(preferences.getString("aiReferenceMode",AiReferenceMode.BOTTOM_CENTER.name)!!) }.getOrDefault(AiReferenceMode.BOTTOM_CENTER))
         aiOverlay.visibility=if(useAiPersonEngine) View.VISIBLE else View.GONE
-        motionOverlay.visibility=if(useAiPersonEngine) View.GONE else View.VISIBLE
+        motionOverlay.visibility=View.VISIBLE
         arrivalCueRouter=ArrivalCueRouter { double,volume ->
             runOnUiThread {
                 toneGenerator?.release()
@@ -301,33 +321,68 @@ class MainActivity : ComponentActivity() {
         arrivalCueRouter.doubleBeepEnabled=preferences.getBoolean("arrivalDoubleBeep",true)
         arrivalCueRouter.volumePercent=preferences.getInt("arrivalSoundVolume",70)
         aiDetector=AiPersonDetector(this,{ result ->
+            replayRecorder?.takeIf { it.recording }?.let { recorder ->
+                val raw=org.json.JSONArray();result.diagnostics.forEach { d -> raw.put(org.json.JSONObject()
+                    .put("classCategoryId",d.detection.classId).put("confidence",d.detection.confidence.toDouble())
+                    .put("box",org.json.JSONArray(listOf(d.detection.bounds.left,d.detection.bounds.top,d.detection.bounds.right,d.detection.bounds.bottom)))
+                    .put("disposition",d.disposition.name).put("reason",d.reason)) }
+                recorder.recordJsonLine("detections.jsonl",org.json.JSONObject().put("frameId",result.frameId)
+                    .put("sourceTimestampNs",result.timestampNs).put("completionElapsedRealtimeNs",result.inferenceCompletedElapsedNs)
+                    .put("sourceWidth",result.sourceWidth).put("sourceHeight",result.sourceHeight)
+                    .put("coordinateTransformEncoding","NORMALIZED_VIEWPORT_V2")
+                    .put("previewToImage",org.json.JSONArray(listOf(result.transform.scaleX,result.transform.skewX,result.transform.translateX,result.transform.skewY,result.transform.scaleY,result.transform.translateY)))
+                    .put("rawDetectionCount",result.rawDetectionCount).put("detections",raw).toString(),result.rawDetectionCount)
+                val tracks=org.json.JSONArray();result.people.forEach { p -> tracks.put(org.json.JSONObject()
+                    .put("trackId",p.trackId).put("confidence",p.confidence.toDouble()).put("state",p.state.name)
+                    .put("origin",if(p.predicted) "PREDICTED" else "AI").put("box",org.json.JSONArray(listOf(p.bounds.left,p.bounds.top,p.bounds.right,p.bounds.bottom)))
+                    .put("reference",p.stableReference?.let { org.json.JSONArray(listOf(it.x,it.y)) } ?: org.json.JSONObject.NULL)
+                    .put("velocity",org.json.JSONArray(listOf(p.velocityX,p.velocityY))).put("trajectory",org.json.JSONArray(p.trajectory.map { org.json.JSONArray(listOf(it.x,it.y)) }))
+                    .put("referenceAnomaly",p.referenceAnomaly ?: org.json.JSONObject.NULL)) }
+                recorder.recordJsonLine("tracking.jsonl",org.json.JSONObject().put("frameId",result.frameId).put("sourceTimestampNs",result.timestampNs)
+                    .put("completionElapsedRealtimeNs",result.inferenceCompletedElapsedNs).put("tracks",tracks).toString())
+                result.crossings.forEach { c -> recorder.recordJsonLine("crossings.jsonl",org.json.JSONObject()
+                    .put("crossingId","${recorder.sessionId}:${c.eventId}").put("trackId",c.trackId).put("sourceTimestampNs",c.timestampNs)
+                    .put("firstTimestampNs",c.firstTimestampNs).put("secondTimestampNs",c.secondTimestampNs).put("direction",c.direction.name)
+                    .put("accepted",true).put("uncertain",c.uncertain).put("reason",c.uncertaintyReason ?: "confirmed")
+                    .put("point",org.json.JSONArray(listOf(c.crossingPoint.x,c.crossingPoint.y))).toString()) }
+            }
             runOnUiThread {
                 if(useAiPersonEngine) {
                     aiOverlay.finishLine=detector.config.finishLine
                     aiOverlay.referenceMode=aiDetector.trackingConfig.referenceMode
                     aiOverlay.torsoPercent=aiDetector.trackingConfig.torsoPercent
                     aiOverlay.update(result)
+                    aiDetector.markOverlayUpdated(result.frameId,activeSessionId,SystemClock.elapsedRealtimeNanos())
                     if(active && sessionState==SessionLifecycleState.RUNNING) synchronized(aiHistoryLock) { aiFrameHistory.addLast(result);while(aiFrameHistory.size>500)aiFrameHistory.removeFirst() }
                     val elapsed=((SystemClock.elapsedRealtimeNanos()-sessionStart).coerceAtLeast(1L)/1e9).coerceAtLeast(.001)
                     val cameraFpsNow=if(active) synchronized(statsLock){received/elapsed} else 0.0
                     val aiFpsNow=aiDetector.counters().completed/elapsed
-                    operatorStatus.text="PERSONE ${result.confirmedTrackCount} · ARRIVI ${(eventSequence.get()-sessionStartEventSequence).coerceAtLeast(0)} · DA VERIFICARE ${uncertainEvents.get()} · CAM ${"%.1f".format(cameraFpsNow)} · AI ${"%.1f".format(aiFpsNow)}/s"
+                    operatorStatus.text=operatorStatusSummary(cameraFpsNow,aiFpsNow)
                     if(active && autoDetecting) result.crossings.forEach { crossing ->
                         val classification=if(crossing.uncertain) MotionClassification.UNCERTAIN else MotionClassification.SINGLE_PASS
                         val box=result.people.firstOrNull { it.trackId==crossing.trackId }?.bounds
+                        val confirmationBox=box?.let { TimedTrackBox(it,TrackBoxOrigin.AI_OBSERVED,result.timestampNs,listOf(result.frameId),listOf(result.timestampNs)) }
+                        val crossingBox=trackBoxAtTimestamp(crossing.trackId,crossing.timestampNs)
                         val motion=MotionEvent(crossing.eventId,crossing.timestampNs,crossing.firstTimestampNs,crossing.secondTimestampNs,
                             crossing.direction,crossing.confidence.toDouble(),1,crossing.uncertain,classification,
-                            crossing.uncertaintyReason ?: "ai_person_track_crossing",crossing.crossingPoint.x,crossing.crossingPoint.y,
+                            "ai_person_track_crossing",crossing.crossingPoint.x,crossing.crossingPoint.y,
                             listOf(crossing.trackId),TrackState.CROSSED,false,true,ReferencePointKind.LOWER_BODY_ESTIMATE,
                             if(crossing.distanceBefore<0) -1 else 1,if(crossing.distanceAfter<0) -1 else 1,
-                            crossing.distanceBefore,crossing.distanceAfter,box,crossing.uncertaintyReason)
-                        acceptMotionEvent(motion,crossing.secondTimestampNs)
+                            crossing.distanceBefore,crossing.distanceAfter,box,crossing.uncertaintyReason,crossingBox,confirmationBox)
+                        acceptMotionEvent(motion,crossing.confirmedTimestampNs.takeIf { it>0L } ?: crossing.secondTimestampNs,"${activeSessionId}:${crossing.eventId}")
+                        showArrivalFeedback(crossing.uncertain)
                         arrivalCueRouter.emit(crossing.eventId,if(crossing.uncertain) ArrivalCue.REVIEW else ArrivalCue.CONFIRMED)
                     }
                 }
             }
-        },{ error -> runOnUiThread { if(useAiPersonEngine) operatorStatus.text="AI non disponibile · $error · seleziona CLASSICO" } },{ detector.config.finishLine })
+        },{ error -> runOnUiThread { if(useAiPersonEngine) operatorStatus.text="AI non disponibile · $error · seleziona CLASSICO" } },{ detector.config.finishLine },
+            runCatching { AiDetectorModel.valueOf(preferences.getString("aiDetectorModel",AiDetectorModel.SSD_MOBILENET_V1.name)!!) }.getOrDefault(AiDetectorModel.SSD_MOBILENET_V1))
         aiDetector.inferenceHz=preferences.getInt("aiInferenceHz",8).coerceIn(1,15)
+        aiDetector.schedulerMode=runCatching { AiSchedulerMode.valueOf(preferences.getString("aiSchedulerMode",AiSchedulerMode.LEGACY_26.name)!!) }.getOrDefault(AiSchedulerMode.LEGACY_26)
+        configuredReplayDurationSeconds=preferences.getInt("replayDurationSeconds",0).takeIf { it in setOf(0,30,60,120) } ?: 0
+        recordReplayRgbInputs=preferences.getBoolean("replayRgbInputs",false)
+        recordReplayColorFrames=preferences.getBoolean("replayColorFrames",false)
+        replayColorFps=preferences.getInt("replayColorFps",15).takeIf { it in setOf(10,15,30) } ?: 15
         aiDetector.trackingConfig=AiTrackingConfig(
             createConfidence=preferences.getString("aiCreateConfidence",null)?.toFloatOrNull() ?: .60f,
             maintainConfidence=preferences.getString("aiMaintainConfidence",null)?.toFloatOrNull() ?: .35f,
@@ -342,9 +397,26 @@ class MainActivity : ComponentActivity() {
             stableSideHits=preferences.getInt("aiStableSideHits",2).coerceIn(1,5),
             maxCrossingIntervalNs=preferences.getLong("aiMaxCrossingIntervalMs",900).coerceIn(100,3000)*1_000_000L,
             referenceMode=runCatching { AiReferenceMode.valueOf(preferences.getString("aiReferenceMode","BOTTOM_CENTER")!!) }.getOrDefault(AiReferenceMode.BOTTOM_CENTER),
-            torsoPercent=preferences.getString("aiTorsoPercent",null)?.toFloatOrNull() ?: .55f)
+            torsoPercent=preferences.getString("aiTorsoPercent",null)?.toFloatOrNull() ?: .55f,
+            globalAssignmentEnabled=preferences.getBoolean("aiGlobalAssignment",false),
+            replayTentativeHistory=preferences.getBoolean("aiReplayTentativeHistory",false),
+            visualTrackingEnabled=preferences.getBoolean("aiVisualTracking",false),
+            tightReferenceOutlierGuardEnabled=preferences.getBoolean("aiTightReferenceOutlierGuard",false),
+            byteTrackTwoStageEnabled=preferences.getBoolean("aiByteTrackTwoStage",false),
+            lostTrackReassociationEnabled=preferences.getBoolean("aiLostTrackReassociation",false),
+            edgeAdaptiveConfirmationEnabled=preferences.getBoolean("aiEdgeAdaptiveConfirmation",false),
+            identityContinuityGuardEnabled=preferences.getBoolean("aiIdentityContinuityGuard",false))
         restoreOperatorConfig();configureDetectionProfileListener();loadEvents();sessionState=SessionLifecycleState.READY;sessionLifecycle.ready()
         if(hasPermission()) initializeCamera() else permission.launch(Manifest.permission.CAMERA)
+    }
+
+    /** Snapshot an observed box at a timestamp, or interpolate between adjacent observed boxes.
+     * Predicted tracker boxes are excluded so an unavailable result stays explicitly unavailable. */
+    private fun trackBoxAtTimestamp(trackId:Long,timestampNs:Long):TimedTrackBox? = synchronized(aiHistoryLock) {
+        val samples=aiFrameHistory.flatMap { frame -> frame.people.map { person ->
+            TrackBoxSample(person.trackId,frame.frameId,frame.timestampNs,person.bounds,person.predicted)
+        } }
+        TrackBoxSynchronizer.at(trackId,timestampNs,samples)
     }
     private fun hasPermission() = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
@@ -367,33 +439,42 @@ class MainActivity : ComponentActivity() {
             lineConfirmed=error==null
             operatorStatus.text=error ?: "Traguardo valido"
             if(::startButton.isInitialized) startButton.isEnabled=error==null
+            if(::operationButtons.isInitialized && operationButtons.childCount>0) operationButtons.getChildAt(0).isEnabled=error==null && !active
             if(error!=null) Toast.makeText(this,error,Toast.LENGTH_LONG).show()
             if(error==null) saveOperatorConfig()
+            if(::aiOverlay.isInitialized) aiOverlay.finishLine=detector.config.finishLine
         }
-        motionOverlay.visibility = View.GONE
+        motionOverlay.visibility = View.VISIBLE
         previewFrame.addView(motionOverlay, FrameLayout.LayoutParams(-1, -1))
         aiOverlay=AiPersonOverlayView(this).apply { visibility=View.GONE }
         previewFrame.addView(aiOverlay,FrameLayout.LayoutParams(-1,-1))
         root.addView(previewFrame, LinearLayout.LayoutParams(-1, dp(230)))
-        operatorStatus = TextView(this).apply { textSize = 14f; text = "Pronto";maxLines=1;ellipsize=android.text.TextUtils.TruncateAt.END;setPadding(dp(8),dp(4),dp(8),dp(4)) }
+        operatorStatus = TextView(this).apply { textSize = 13f; text = "Pronto";maxLines=2;ellipsize=android.text.TextUtils.TruncateAt.END;setPadding(dp(8),dp(4),dp(8),dp(4));setOnClickListener {
+            replayRecorder?.takeIf { it.recording }?.let { recorder -> recorder.finish();aiDetector.replayRecorder=null;Toast.makeText(this@MainActivity,"Arresto anticipato della registrazione replay",Toast.LENGTH_SHORT).show() }
+        } }
         root.addView(operatorStatus)
         quickMotion=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;visibility=View.GONE }
         cameraPositionQuick=Button(this).apply { text="POSIZIONE\nFRONTALE";textSize=10f;setOnClickListener { chooseCameraPosition() } }
         photoProfileQuick=Button(this).apply { text="PROFILO FOTOGRAFICO\nSTANDARD · 5 offset";textSize=10f;setOnClickListener {
             val labels=listOf("STANDARD · -300, -150, 0, +150, +300 ms","RAPIDO · -200, -100, 0, +100, +200 ms","SPRINT · -100, -50, 0, +50, +100 ms","Personalizzato")
-            AlertDialog.Builder(this@MainActivity).setTitle("PROFILO FOTOGRAFICO").setItems(labels.toTypedArray()) { _,which -> photoProfile.setSelection(which) }.show()
+            AlertDialog.Builder(this@MainActivity).setTitle("PROFILO FOTOGRAFICO").setItems(labels.toTypedArray()) { _,which ->
+                photoProfile.setSelection(which,false)
+                applyPhotoProfileSelection(which,persist=true)
+            }.show()
         } }
         overlayQuick=Button(this).apply { text="Overlay diagnostico: OFF";textSize=10f;setOnClickListener { diagnosticsToggle.isChecked=!diagnosticsToggle.isChecked } }
-        engineQuick=Button(this).apply { text="MOTORE\nAI PERSONE";textSize=10f;setOnClickListener { if(!active) { useAiPersonEngine=!useAiPersonEngine;preferences.edit().putBoolean("aiPersonEngine",useAiPersonEngine).apply();text=if(useAiPersonEngine) "MOTORE\nAI PERSONE" else "MOTORE\nCLASSICO";aiOverlay.visibility=if(useAiPersonEngine) View.VISIBLE else View.GONE;motionOverlay.visibility=if(useAiPersonEngine) View.GONE else View.VISIBLE;operatorStatus.text=if(useAiPersonEngine) "AI · CPU · inizializzazione" else "Rilevatore classico" } } }
+        engineQuick=Button(this).apply { text="MOTORE\nAI PERSONE";textSize=10f;setOnClickListener { if(!active) { useAiPersonEngine=!useAiPersonEngine;preferences.edit().putBoolean("aiPersonEngine",useAiPersonEngine).apply();text=if(useAiPersonEngine) "MOTORE\nAI PERSONE" else "MOTORE\nCLASSICO";aiOverlay.visibility=if(useAiPersonEngine) View.VISIBLE else View.GONE;motionOverlay.visibility=View.VISIBLE;operatorStatus.text=if(useAiPersonEngine) "AI · CPU · inizializzazione" else "Rilevatore classico" } } }
         engineQuick.setOnLongClickListener { val rates=intArrayOf(3,5,8,10,15);val selected=rates.indexOf(aiDetector.inferenceHz).coerceAtLeast(0);AlertDialog.Builder(this).setTitle("FREQUENZA INFERENZA AI").setSingleChoiceItems(rates.map { "$it inferenze/s" }.toTypedArray(),selected) { dialog,which -> aiDetector.inferenceHz=rates[which];dialog.dismiss();Toast.makeText(this,"AI ${rates[which]} inferenze/s",Toast.LENGTH_SHORT).show() }.show();true }
-        quickMotion.addView(cameraPositionQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(photoProfileQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(engineQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(overlayQuick,LinearLayout.LayoutParams(0,dp(58),1f));root.addView(quickMotion)
+        referenceQuick=Button(this).apply { contentDescription="Selettore rapido punto di riferimento AI";text=quickReferenceLabel(AiReferenceMode.BOTTOM_CENTER);textSize=9f;setOnClickListener { if(!active) { val modes=AiReferenceMode.entries;val next=modes[(aiDetector.trackingConfig.referenceMode.ordinal+1)%modes.size];aiDetector.trackingConfig=aiDetector.trackingConfig.copy(referenceMode=next);aiOverlay.referenceMode=next;preferences.edit().putString("aiReferenceMode",next.name).apply();text=quickReferenceLabel(next);operatorStatus.text="Riferimento AI: ${next.name}" } } }
+        quickMotion.addView(cameraPositionQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(photoProfileQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(engineQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(referenceQuick,LinearLayout.LayoutParams(0,dp(58),1f));quickMotion.addView(overlayQuick,LinearLayout.LayoutParams(0,dp(58),1f))
         viewModeRow=LinearLayout(this).apply { orientation=LinearLayout.HORIZONTAL;visibility=View.GONE;gravity=android.view.Gravity.CENTER_VERTICAL }
         viewModeRow.addView(TextView(this).apply { text="VISUALIZZAZIONE";setPadding(dp(8),0,dp(8),0) })
         visualizationSpinner=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("NORMALE","TRACKING","MOVIMENTO","GEOMETRIA"));contentDescription="Modalità visualizzazione diagnostica" }
-        viewModeRow.addView(visualizationSpinner,LinearLayout.LayoutParams(0,dp(48),1f));root.addView(viewModeRow)
+        viewModeRow.addView(visualizationSpinner,LinearLayout.LayoutParams(0,dp(48),1f))
         visualizationSpinner.onItemSelectedListener=simpleSelection { index -> diagnosticViewMode=DiagnosticVisualMode.entries[index.coerceIn(0,DiagnosticVisualMode.entries.lastIndex)];motionOverlay.visualMode=diagnosticViewMode;motionOverlay.invalidate() }
         val scroll = ScrollView(this);settingsScroll=scroll; val controls = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(8), dp(4), dp(8), dp(8)) };settingsContainer=controls
         controls.addView(Button(this).apply { text="← OPERATIVO";minHeight=dp(52);setOnClickListener { showScreen(AppScreen.DETECTION) } })
+        controls.addView(quickMotion);controls.addView(viewModeRow)
         scroll.addView(controls); root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
         fun collapsible(parent:LinearLayout,title:String,expanded:Boolean=false):LinearLayout {
             val key="sectionOpen."+title.substringAfter(". ").lowercase().replace(' ','_')
@@ -424,11 +505,10 @@ class MainActivity : ComponentActivity() {
         memory = integerParameter(acquisitionBody,"Limite memoria buffer",8,128,8,"MiB",64) { if(!restoringOperatorConfig)saveDetectionConfig() }
         roi = EditText(this).apply { hint = "ROI centrale: percentuale (default 100)"; setText("100"); inputType = 2 }; acquisitionBody.addView(roi)
         acquisitionBody.addView(Button(this).apply {
-            text="APPLICA CONFIGURAZIONE COLLAUDO"
-            setOnClickListener { applyTrialConfiguration() }
+            text="COLLAUDO AI · RIEPILOGO E DURATA"
+            setOnClickListener { showTrialPresetDialog() }
         })
-        val buttons = LinearLayout(this);captureButtons=buttons
-        fun button(text: String, action: () -> Unit) { buttons.addView(Button(this).apply { this.text = text; setOnClickListener { action() } }, LinearLayout.LayoutParams(0, dp(48), 1f)) }
+        val buttons = LinearLayout(this).apply { orientation=LinearLayout.VERTICAL };captureButtons=buttons
         startButton=Button(this).apply { text="AVVIA"; setOnClickListener {
             if(mode.selectedItemPosition==5) {
                 checkGeometryCompatibility()
@@ -436,14 +516,14 @@ class MainActivity : ComponentActivity() {
                 if(geometryError!=null) { operatorStatus.text=geometryError;Toast.makeText(this@MainActivity,geometryError,Toast.LENGTH_LONG).show();return@setOnClickListener }
                 if(!lineConfirmed) { operatorStatus.text="Correggi o riposiziona la linea sulla preview";return@setOnClickListener }
                 autoDetecting=true;detector.resetModel();motionOverlay.finishLineConfiguration();lineEditing=false
+                motionOverlay.interactionEnabled=false
             }
             startCapture()
         } }
         stopButton=Button(this).apply { text="STOP"; setOnClickListener { if(sessionState==SessionLifecycleState.STOPPING) forceCloseAction?.invoke() else { autoDetecting=false; stopCapture() } } }
         startButton.setBackgroundColor(0xff16803c.toInt());startButton.setTextColor(android.graphics.Color.WHITE)
         stopButton.setBackgroundColor(0xffb3261e.toInt());stopButton.setTextColor(android.graphics.Color.WHITE)
-        buttons.addView(startButton,LinearLayout.LayoutParams(0,dp(48),1f)); buttons.addView(stopButton,LinearLayout.LayoutParams(0,dp(48),1f))
-        button("Azzera") { autoDetecting=false; resetStats() }; root.addView(buttons)
+        buttons.addView(startButton,LinearLayout.LayoutParams(-1,dp(60))); buttons.addView(stopButton,LinearLayout.LayoutParams(-1,dp(60)))
         val actions = LinearLayout(this)
         fun act(text: String, action: () -> Unit) { actions.addView(Button(this).apply { this.text = text; textSize = 10f; setOnClickListener { action() } }, LinearLayout.LayoutParams(0, dp(48), 1f)) }
         act("Estrai") { extractSelected() }; act("5 passaggi") { simulateGroup() }; act("Storico") { showEventHistory() }; act("Copia riepilogo") { copySummary() }; controls.addView(actions)
@@ -482,7 +562,7 @@ class MainActivity : ComponentActivity() {
         directionSpinner.onItemSelectedListener=simpleSelection { i -> if(!active){crossingMode=when(i){1->CrossingMode.REVERSE_DIRECTION;2->CrossingMode.BOTH_DIRECTIONS;else->CrossingMode.VALID_DIRECTION};detector.config=detector.config.copy(direction=MotionDirection.BOTH,crossingMode=crossingMode);if(lineConfirmed)saveOperatorConfig()} }
         photoProfile=Spinner(this).apply { contentDescription="Profilo fotografico attivo";minimumHeight=dp(48);adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("STANDARD · -300, -150, 0, +150, +300 ms","RAPIDO · -200, -100, 0, +100, +200 ms","SPRINT · -100, -50, 0, +50, +100 ms","Personalizzato"));photoBody.addView(this) }
         photoOffsets=EditText(this).apply { hint="Offset foto evento (ms, virgole)";setText("-300,-150,0,150,300");inputType=android.text.InputType.TYPE_CLASS_TEXT;isFocusable=false;isClickable=false };photoBody.addView(photoOffsets)
-        photoProfile.onItemSelectedListener=simpleSelection { index -> if(index<PhotoProfile.entries.size){photoOffsets.setText(PhotoProfile.entries[index].offsetsMs.joinToString(","));photoOffsets.isFocusable=false;photoOffsets.isClickable=false}else{photoOffsets.isFocusableInTouchMode=true;photoOffsets.isClickable=true;photoOffsets.hint="Offset personalizzati (ms, virgole)"};val profileName=if(index<PhotoProfile.entries.size)PhotoProfile.entries[index].name else "Personalizzato";photoProfileQuick.text="PROFILO FOTOGRAFICO\n$profileName · ${photoOffsets.text} ms";if(!restoringOperatorConfig)saveOperatorConfig() }
+        photoProfile.onItemSelectedListener=simpleSelection { index -> applyPhotoProfileSelection(index,persist=true) }
         storageLimit=integerParameter(bufferBody,"Limite archivio foto",16,2048,16,"MiB",512) { }
         bufferBody.addView(Button(this).apply { text="Ricalibra sfondo";setOnClickListener { detector.resetModel();operatorStatus.text="Calibrazione sfondo…" } })
         diagnosticsToggle=CheckBox(this).apply { text="Report dettagliato";isChecked=false;setOnCheckedChangeListener { _,checked -> detailedDiagnostics=checked;panel.visibility=if(checked)View.VISIBLE else View.GONE;overlayQuick.text=if(checked)"Report diagnostico: ON" else "Report diagnostico: OFF" } };diagnosticsBody.addView(diagnosticsToggle)
@@ -497,6 +577,11 @@ class MainActivity : ComponentActivity() {
         val hardwareButton=Button(this).apply { text="Capacità fotocamere Camera2";setOnClickListener { hardwarePanel.visibility=if(hardwarePanel.visibility==View.VISIBLE)View.GONE else View.VISIBLE;if(hardwarePanel.visibility==View.VISIBLE)hardwarePanel.text=hardwareReport() } };diagnosticsBody.addView(hardwareButton)
         hardwarePanel=TextView(this).apply { textSize=11f;setTextIsSelectable(true);visibility=View.GONE };diagnosticsBody.addView(hardwarePanel)
         diagnosticsBody.addView(Button(this).apply { text="Copia report hardware";setOnClickListener { copyText("Capacità Camera2",hardwareReport()) } })
+        diagnosticsBody.addView(Button(this).apply { text="CATTURA UN FRAME Y · TORNA ALLA PREVIEW";setOnClickListener {
+            diagnosticYCaptureNextSession.set(true)
+            Toast.makeText(this@MainActivity,"Cattura Y armata: il primo frame della prossima sessione sarà esportato",Toast.LENGTH_LONG).show()
+            showScreen(AppScreen.DETECTION)
+        } })
         historyBody.addView(Button(this).apply { text="Storico eventi";setOnClickListener { showEventHistory() } })
         historyBody.addView(Button(this).apply { text="Esporta JSON sessione";setOnClickListener { exportSessionJson() } })
         historyBody.addView(Button(this).apply { text="Esporta ZIP sessione con foto…";setOnClickListener { confirmSessionZipExport() } })
@@ -512,6 +597,9 @@ class MainActivity : ComponentActivity() {
         resultAction("COPIA RIEPILOGO") { copySummary() }
         resultAction("ESPORTA JSON") { exportSessionJson() }
         resultAction("ESPORTA ZIP CON FOTO") { confirmSessionZipExport() }
+        resultAction("ESPORTA COLLAUDO COMPLETO") { exportCompleteTrialZip() }
+        resultAction("ESPORTA REPLAY") { exportReplayZip() }
+        resultAction("CONFRONTO AI OFFLINE · 4 VARIANTI") { runComparativeReplay() }
         resultAction("CONDIVIDI") { shareLastExport() }
         resultAction("NUOVA SESSIONE") { finalSessionSnapshot=null;showScreen(AppScreen.DETECTION) }
         controls.addView(resultActions)
@@ -521,31 +609,30 @@ class MainActivity : ComponentActivity() {
         }
         operationButton("INVERTI") { if(!active&&lineConfirmed) { detector.config=detector.config.copy(finishLine=detector.config.finishLine.copy(validSide=-detector.config.finishLine.validSide));motionOverlay.updateConfig(detector.config);saveOperatorConfig() } }
         operationButton("RISULTATI") { showScreen(AppScreen.RESULTS) }
-        operationButton("⚙") { showScreen(AppScreen.CONFIGURATION) }
+        operationButton("IMPOSTAZIONI") { showScreen(AppScreen.CONFIGURATION) }
+        trialPresetButton=Button(this).apply { text="COLLAUDO AI";textSize=11f;minHeight=dp(52);setOnClickListener { showTrialPresetDialog() } }
+        operationButtons.addView(trialPresetButton,LinearLayout.LayoutParams(0,dp(54),1f))
         retryCameraButton=Button(this).apply { text="RIPROVA FOTOCAMERA";minHeight=dp(52);visibility=View.GONE;setOnClickListener { if(!active){previewRecoveryAttempts=0;initializeCamera()} } }
         operationButtons.addView(retryCameraButton,LinearLayout.LayoutParams(0,dp(54),1f))
         mode.onItemSelectedListener=simpleSelection { selected ->
             val isMotion=selected==5
-            motionOverlay.visibility=if(isMotion&&!useAiPersonEngine) View.VISIBLE else View.GONE
+            motionOverlay.visibility=if(isMotion) View.VISIBLE else View.GONE
             aiOverlay.visibility=if(isMotion&&useAiPersonEngine) View.VISIBLE else View.GONE
             motionControls.visibility=if(isMotion) View.VISIBLE else View.GONE
-            quickMotion.visibility=if(isMotion) View.VISIBLE else View.GONE
-            viewModeRow.visibility=if(isMotion) View.VISIBLE else View.GONE
+            quickMotion.visibility=if(isMotion&&currentScreen==AppScreen.CONFIGURATION) View.VISIBLE else View.GONE
+            viewModeRow.visibility=if(isMotion&&currentScreen==AppScreen.CONFIGURATION) View.VISIBLE else View.GONE
             panel.visibility=if(isMotion && !detailedDiagnostics) View.GONE else View.VISIBLE
             startButton.text="AVVIA"
             stopButton.text="STOP"
             render()
         }
         androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window,false)
-        if(buttons.childCount>2) buttons.removeViewAt(2)
         root.removeAllViews()
-        root.addView(TextView(this).apply { text="Gran Volpe Plus · Camera Lab 2.1";textSize=16f;setTypeface(typeface,android.graphics.Typeface.BOLD);setPadding(dp(10),dp(3),dp(10),dp(3)) },LinearLayout.LayoutParams(-1,dp(36)))
+        root.addView(TextView(this).apply { text="Gran Volpe Plus · Camera Lab 2.7";textSize=16f;setTypeface(typeface,android.graphics.Typeface.BOLD);setPadding(dp(10),dp(3),dp(10),dp(3)) },LinearLayout.LayoutParams(-1,dp(36)))
         root.addView(previewFrame,LinearLayout.LayoutParams(-1,0,1f))
-        root.addView(operatorStatus,LinearLayout.LayoutParams(-1,dp(40)))
-        root.addView(buttons,LinearLayout.LayoutParams(-1,dp(52)))
-        root.addView(operationButtons,LinearLayout.LayoutParams(-1,dp(52)))
-        root.addView(quickMotion)
-        root.addView(viewModeRow)
+        root.addView(operatorStatus,LinearLayout.LayoutParams(-1,dp(48)))
+        root.addView(buttons,LinearLayout.LayoutParams(-1,dp(60)))
+        root.addView(operationButtons,LinearLayout.LayoutParams(-1,dp(58)))
         root.addView(scroll,LinearLayout.LayoutParams(-1,0,1f))
         setContentView(root)
         androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root) { view, windowInsets ->
@@ -571,12 +658,15 @@ class MainActivity : ComponentActivity() {
         stopButton.visibility=if(isDetection&&active) View.VISIBLE else View.GONE
         startButton.isEnabled=lineConfirmed && FinishLineValidator.error(detector.config.zone,detector.config.finishLine)==null
         operationButtons.getChildAt(0)?.isEnabled=lineConfirmed&&!active
-        quickMotion.visibility=View.GONE
+        quickMotion.visibility=if(isConfig && mode.selectedItemPosition==5) View.VISIBLE else View.GONE
         viewModeRow.visibility=if(isConfig&&mode.selectedItemPosition==5) View.VISIBLE else View.GONE
         settingsContainer.visibility=if(isConfig||isResults) View.VISIBLE else View.GONE
         settingsScroll.layoutParams=LinearLayout.LayoutParams(-1,0,if(isConfig||isResults) 1f else 0f)
         if(isConfig) {
-            for(i in 0 until settingsContainer.childCount) settingsContainer.getChildAt(i).visibility=if(settingsContainer.getChildAt(i)===motionControls) { if(mode.selectedItemPosition==5) View.VISIBLE else View.GONE } else View.VISIBLE
+            for(i in 0 until settingsContainer.childCount) {
+                val child=settingsContainer.getChildAt(i)
+                child.visibility=if(child===motionControls || child===quickMotion || child===viewModeRow) { if(mode.selectedItemPosition==5) View.VISIBLE else View.GONE } else View.VISIBLE
+            }
         } else if(isResults) {
             for(i in 0 until settingsContainer.childCount) {
                 val child=settingsContainer.getChildAt(i)
@@ -587,6 +677,7 @@ class MainActivity : ComponentActivity() {
         panel.visibility=if(isResults) View.VISIBLE else View.GONE
         if(isDetection && ::preview.isInitialized && preview.previewStreamState.value!=PreviewView.StreamState.STREAMING) schedulePreviewWatchdog()
     }
+    private fun quickReferenceLabel(mode:AiReferenceMode)=when(mode){AiReferenceMode.BOTTOM_CENTER->"RIF.\nBOTTOM";AiReferenceMode.LOWER_BODY->"RIF.\nLOWER";AiReferenceMode.TORSO_ESTIMATE->"RIF.\nTORSO"}
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
     private fun updateConfirmationTime() {
         if(!::confirmationTimeText.isInitialized || !::confirmationFramesInput.isInitialized) return
@@ -632,7 +723,11 @@ class MainActivity : ComponentActivity() {
     private fun geometryCheckpoint(stage:String) {
         if(!::preview.isInitialized) return
         val location=IntArray(2);preview.getLocationOnScreen(location)
-        val line=detector.config.finishLine;val transform=previewOutputTransform?.toString() ?: "unavailable"
+        val line=detector.config.finishLine;val output=previewOutputTransform
+        val transform=output?.let { value ->
+            val matrix=FloatArray(9);value.matrix.getValues(matrix)
+            "matrix=${matrix.joinToString(",")}"
+        } ?: "unavailable"
         sessionGeometrySamples.add("checkpoint=$stage|preview=${preview.width}x${preview.height}|screen=${location[0]},${location[1]}|crop=$lastObservedCrop|rotation=$lastObservedRotation|targetRotation=$cameraTargetRotation|transform=$transform|roi=${detector.config.zone}|A=${line.a}|B=${line.b}|validSide=${line.validSide}")
     }
     private fun initializeCamera() {
@@ -697,35 +792,148 @@ class MainActivity : ComponentActivity() {
         val zone=if(cameraPositionMode==CameraPositionMode.FRONTALE) FinishGeometryPresets.FRONT_ZONE else detector.config.zone
         detector.config=detector.config.copy(zone=zone,finishLine=line,crossingMode=crossingMode,direction=MotionDirection.BOTH)
     }
-    private fun applyTrialConfiguration() {
+    private fun showTrialPresetDialog() {
+        if(active || stopping) { Toast.makeText(this,"Arresta la sessione prima di cambiare preset",Toast.LENGTH_LONG).show();return }
+        val colorFps=15
+        val maximum=TrialPresetPolicy.longestSustainableDuration(filesDir.usableSpace,colorFps)
+        val choices=listOf(30,60,120)
+        val recommended=maximum.takeIf { it>0 } ?: 0
+        val selected=when {
+            trialPresetState.getBoolean("active",false) && configuredReplayDurationSeconds in choices &&
+                (recommended==0 || configuredReplayDurationSeconds<=recommended) -> configuredReplayDurationSeconds
+            recommended>0 -> recommended
+            else -> 30
+        }
+        val content=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;setPadding(dp(20),dp(10),dp(20),dp(4)) }
+        content.addView(TextView(this).apply { text="COLLAUDO AI\nEfficientDet · Tracking H\nReplay colore + Y · 15 FPS\nFotografie RAPIDO · 5 per evento\nAudio confermato e doppio bip attivo";textSize=16f })
+        content.addView(TextView(this).apply { text="Durata";setPadding(0,dp(14),0,0) })
+        val group=RadioGroup(this).apply { orientation=RadioGroup.VERTICAL }
+        choices.forEach { seconds->
+            val estimate=ReplayRecordingEstimate.calculate(seconds,15,colorFps=15,includeColor=true)
+            val radio=RadioButton(this).apply { id=View.generateViewId();text="$seconds secondi · ${"%.0f".format(estimate.totalMiB)} MiB stimati";minHeight=dp(48);isEnabled=recommended>0 && seconds<=recommended }
+            group.addView(radio);if(seconds==selected)group.check(radio.id)
+        }
+        content.addView(group)
+        val freeMiB=filesDir.usableSpace/1048576.0
+        content.addView(TextView(this).apply {
+            text=if(recommended==0) "Spazio libero ${"%.0f".format(freeMiB)} MiB. Nessuna durata rientra nel limite di sicurezza di 32 MiB liberi oltre la stima."
+            else "Durata massima sostenibile: $recommended s. Spazio libero ${"%.0f".format(freeMiB)} MiB. Limite recorder ${REPLAY_RECORDER_MAX_BYTES/1048576} MiB."
+            textSize=13f;setPadding(0,dp(8),0,dp(8))
+        })
+        val builder=AlertDialog.Builder(this).setTitle("Preset collaudo")
+            .setView(ScrollView(this).apply { addView(content) })
+            .setNegativeButton("Chiudi",null)
+            .setPositiveButton("APPLICA COLLAUDO AI",null)
+        if(trialPresetState.getBoolean("active",false)) builder.setNeutralButton("RIPRISTINA CONFIGURAZIONE PRECEDENTE",null)
+        val dialog=builder.create()
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).isEnabled=recommended>0
+            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+                val checkedIndex=(0 until group.childCount).indexOfFirst { group.getChildAt(it).id==group.checkedRadioButtonId }
+                val duration=choices.getOrElse(checkedIndex) { selected }
+                applyTrialConfiguration(duration)
+                dialog.dismiss()
+            }
+            if(trialPresetState.getBoolean("active",false)) dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                restoreTrialConfiguration();dialog.dismiss()
+            }
+        }
+        dialog.show()
+    }
+
+    private fun saveTrialPreviousConfiguration() {
+        if(trialPresetState.getBoolean("active",false))return
+        savePersistentUiState()
+        val snapshot=org.json.JSONObject()
+        preferences.all.forEach { (key,value)->
+            if(key.startsWith("trialPreset"))return@forEach
+            val entry=org.json.JSONObject()
+            when(value) {
+                is String->entry.put("type","string").put("value",value)
+                is Boolean->entry.put("type","boolean").put("value",value)
+                is Int->entry.put("type","int").put("value",value)
+                is Long->entry.put("type","long").put("value",value)
+                is Float->entry.put("type","float").put("value",value.toDouble())
+                else->Unit
+            }
+            if(entry.has("type"))snapshot.put(key,entry)
+        }
+        check(trialPresetState.edit().putString("previous",snapshot.toString()).putBoolean("active",true).commit()) { "Impossibile salvare la configurazione precedente" }
+    }
+
+    private fun restoreTrialConfiguration() {
+        val raw=trialPresetState.getString("previous",null) ?: run { trialPresetState.edit().clear().commit();recreate();return }
+        val snapshot=org.json.JSONObject(raw)
+        val editor=preferences.edit().clear()
+        val keys=snapshot.keys()
+        while(keys.hasNext()) {
+            val key=keys.next();val item=snapshot.getJSONObject(key)
+            when(item.getString("type")) {
+                "string"->editor.putString(key,item.getString("value"))
+                "boolean"->editor.putBoolean(key,item.getBoolean("value"))
+                "int"->editor.putInt(key,item.getInt("value"))
+                "long"->editor.putLong(key,item.getLong("value"))
+                "float"->editor.putFloat(key,item.getDouble("value").toFloat())
+            }
+        }
+        check(editor.commit()) { "Impossibile ripristinare la configurazione" }
+        trialPresetState.edit().clear().commit()
+        recreate()
+    }
+
+    private fun applyTrialConfiguration(replayDurationSeconds:Int) {
         if(active || stopping) { Toast.makeText(this,"Arresta la sessione prima di applicare la configurazione",Toast.LENGTH_LONG).show();return }
+        val estimate=ReplayRecordingEstimate.calculate(replayDurationSeconds,15,colorFps=15,includeColor=true)
+        if(estimate.totalBytes+32L*1024*1024>filesDir.usableSpace || estimate.totalBytes>REPLAY_RECORDER_MAX_BYTES) {
+            Toast.makeText(this,"Durata non sostenibile con lo spazio libero; scegli una durata inferiore",Toast.LENGTH_LONG).show();return
+        }
+        saveTrialPreviousConfiguration()
+        val priorConfig=detector.config
+        val priorResolution=preferences.getInt("resolution",resolution.selectedItemPosition)
+        val priorCameraPosition=cameraPositionMode
         restoringOperatorConfig=true
         mode.setSelection(5);resolution.setSelection(1);fps.setSelection(4);bufferType.setSelection(1)
         duration.setSelection(1);memory.setText("64");cameraPositionMode=CameraPositionMode.FRONTALE
-        photoProfile.setSelection(PhotoProfile.RAPIDO.ordinal)
+        useAiPersonEngine=true;engineQuick.text="MOTORE\nAI PERSONE"
+        aiRateSpinner.setSelection(4);aiDetector.inferenceHz=15
+        photoProfile.setSelection(PhotoProfile.RAPIDO.ordinal);applyPhotoProfileSelection(PhotoProfile.RAPIDO.ordinal,persist=false)
         detectionProfileSpinner.setSelection(DetectionProfile.COLLAUDO_FRONTALE.ordinal)
-        detector.config=DetectionProfiles.apply(DetectionProfile.COLLAUDO_FRONTALE,detector.config)
-        sensitivityInput.setText(detector.config.sensitivity.toString());minimumAreaInput.setText(detector.config.minimumAreaPercent.toString())
-        confirmationFramesInput.setText(detector.config.confirmationFrames.toString());lowerReferenceInput.setText(detector.config.lowerReferencePercent.toString())
-        hysteresisInput.setText((detector.config.lineHysteresis*1000).toInt().toString())
-        sampleStepSpinner.setSelection(listOf(4,8,12,16).indexOf(detector.config.sampleStep).coerceAtLeast(0));updateConfirmationTime()
-        diagnosticsToggle.isChecked=true;minPerformanceToggle.isChecked=false
-        val geometryValid=FinishLineValidator.error(detector.config.zone,detector.config.finishLine)==null
-        if(!geometryValid) setDefaultFinishLine()
-        cameraPositionQuick.text="POSIZIONE\nFRONTALE"
-        motionOverlay.updateConfig(detector.config)
+        detector.config=TrialPresetPolicy.preserveOperatorGeometry(DetectionProfiles.apply(DetectionProfile.COLLAUDO_FRONTALE,detector.config),priorConfig)
+        aiDetector.trackingConfig=aiDetector.trackingConfig.copy(referenceMode=AiReferenceMode.BOTTOM_CENTER,byteTrackTwoStageEnabled=true)
+        aiOverlay.referenceMode=AiReferenceMode.BOTTOM_CENTER
+        aiDetector.schedulerMode=AiSchedulerMode.LATEST_FRAME
+        arrivalCueRouter.enabled=true;arrivalCueRouter.doubleBeepEnabled=true
+        configuredReplayDurationSeconds=replayDurationSeconds;recordReplayColorFrames=true;replayColorFps=15;recordReplayRgbInputs=false
+        diagnosticsToggle.isChecked=true;detailedDiagnostics=false;minPerformanceToggle.isChecked=false;minimumPerformanceMode=false
+        preferences.edit().putBoolean("aiPersonEngine",true).putInt("aiInferenceHz",15)
+            .putString("aiDetectorModel",AiDetectorModel.EFFICIENTDET_LITE0_INT8.name)
+            .putString("aiReferenceMode",AiReferenceMode.BOTTOM_CENTER.name).putBoolean("aiByteTrackTwoStage",true)
+            .putString("aiSchedulerMode",AiSchedulerMode.LATEST_FRAME.name)
+            .putInt("replayDurationSeconds",replayDurationSeconds).putBoolean("replayColorFrames",true).putInt("replayColorFps",15).putBoolean("replayRgbInputs",false)
+            .putBoolean("arrivalSoundEnabled",true).putBoolean("arrivalDoubleBeep",true).putBoolean("detailedDiagnostics",false)
+            .putBoolean("minimumPerformance",false).putInt("fps",4).putInt("resolution",1).putInt("mode",5).putInt("photoProfile",PhotoProfile.RAPIDO.ordinal).apply()
         restoringOperatorConfig=false
+        updateConfirmationTime();motionOverlay.updateConfig(detector.config)
+        if(priorResolution!=1 || priorCameraPosition!=CameraPositionMode.FRONTALE)lineConfirmed=false
+        lineConfirmed=lineConfirmed&&FinishLineValidator.error(detector.config.zone,detector.config.finishLine)==null
+        cameraPositionQuick.text="POSIZIONE\nFRONTALE";referenceQuick.text=quickReferenceLabel(AiReferenceMode.BOTTOM_CENTER)
         saveOperatorConfig();saveDetectionConfig();savePersistentUiState()
-        operatorStatus.text="Configurazione collaudo applicata · fallback effettivi: analisi $actualSize, preview $previewSize"
+        preferences.edit().putString("aiDetectorModel",AiDetectorModel.EFFICIENTDET_LITE0_INT8.name).apply()
+        trialPresetButton.text="AI\nATTIVO"
+        if(aiDetector.detectorModel!=AiDetectorModel.EFFICIENTDET_LITE0_INT8) {
+            operatorStatus.text="COLLAUDO AI configurato · inizializzo EfficientDet"
+            recreate();return
+        }
+        operatorStatus.text=if(lineConfirmed) "COLLAUDO AI · EfficientDet · Tracking H · replay ${replayDurationSeconds}s"
+            else "COLLAUDO AI · riallinea e conferma la linea per la nuova geometria camera"
         showScreen(AppScreen.DETECTION)
-        Toast.makeText(this,"Configurazione collaudo applicata",Toast.LENGTH_SHORT).show()
+        Toast.makeText(this,"COLLAUDO AI pronto · linea e verso preservati",Toast.LENGTH_LONG).show()
     }
     private fun geometrySignature():String {
         val manager=getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
         val cameraId=manager.cameraIdList.firstOrNull { manager.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING)==CameraCharacteristics.LENS_FACING_BACK } ?: "back-default"
         val orientation=runCatching { manager.getCameraCharacteristics(cameraId).get(CameraCharacteristics.SENSOR_ORIENTATION) ?: -1 }.getOrDefault(-1)
-        val vw=preview.width.coerceAtLeast(1);val vh=preview.height.coerceAtLeast(1)
-        return "$cameraId|sensor=$orientation|display=${preview.display?.rotation ?: 0}|request=${resolution.selectedItem ?: "1280x720"}|previewAspect=${vw.toFloat()/vh}"
+        return "$cameraId|sensor=$orientation|display=${preview.display?.rotation ?: 0}|request=${resolution.selectedItem ?: "1280x720"}|cameraPosition=$cameraPositionMode|scale=${preview.scaleType}"
     }
     private fun checkGeometryCompatibility() {
         val current=geometrySignature();savedGeometrySignature=preferences.getString("geometrySignature",null)
@@ -736,6 +944,7 @@ class MainActivity : ComponentActivity() {
             lineConfirmed=false;operatorStatus.text="Campo visivo cambiato: trascina la linea sulla preview per riallinearla."
         } else lineConfirmed=FinishLineValidator.error(detector.config.zone,detector.config.finishLine)==null
         if(::startButton.isInitialized) startButton.isEnabled=lineConfirmed
+        if(::operationButtons.isInitialized && operationButtons.childCount>0) operationButtons.getChildAt(0).isEnabled=lineConfirmed && !active
     }
     private fun saveOperatorConfig() {
         val line=detector.config.finishLine
@@ -745,6 +954,18 @@ class MainActivity : ComponentActivity() {
             .putInt("photoProfile",photoProfile.selectedItemPosition).putString("photoOffsets",photoOffsets.text.toString())
             .putInt("storageLimitMiB",storageLimit.text.toString().toIntOrNull()?.coerceIn(16,2048)?:512)
             .putBoolean("lineConfirmed",lineConfirmed).putString("geometrySignature",savedGeometrySignature).apply()
+    }
+    private fun applyPhotoProfileSelection(index:Int,persist:Boolean) {
+        if(index<PhotoProfile.entries.size) {
+            photoOffsets.setText(PhotoProfile.entries[index].offsetsMs.joinToString(","))
+            photoOffsets.isFocusable=false;photoOffsets.isClickable=false
+        } else {
+            photoOffsets.isFocusableInTouchMode=true;photoOffsets.isClickable=true
+            photoOffsets.hint="Offset personalizzati (ms, virgole)"
+        }
+        val name=if(index<PhotoProfile.entries.size) PhotoProfile.entries[index].name else "Personalizzato"
+        photoProfileQuick.text="PROFILO FOTOGRAFICO\n$name · ${photoOffsets.text} ms"
+        if(persist && !restoringOperatorConfig && ::storageLimit.isInitialized) saveOperatorConfig()
     }
     private fun saveDetectionConfig() {
         val c=detector.config
@@ -857,18 +1078,45 @@ class MainActivity : ComponentActivity() {
         }
         sessionGeneration=sessionLifecycle.begin()
         activeSessionId=java.util.UUID.randomUUID().toString();sessionStartedUtcMs=System.currentTimeMillis()
+        if(::aiDetector.isInitialized) aiDetector.traceSessionId=activeSessionId
         sessionStartEventSequence=eventSequence.get()
         finalSessionSnapshot=null
         acquisitionUnbound=false
+        val selectedPhotoProfile=photoProfile.selectedItemPosition
+        if(selectedPhotoProfile in PhotoProfile.entries.indices) {
+            val expectedOffsets=PhotoProfile.entries[selectedPhotoProfile].offsetsMs
+            if(parsePhotoOffsets()!=expectedOffsets) photoOffsets.setText(expectedOffsets.joinToString(","))
+        }
         activePhotoOffsets=parsePhotoOffsets()
         sessionMode=mode.selectedItemPosition
-        sessionPreviewOutputTransform=validatedPreviewTransform
+        // The Preview use case is rebound below. Its pre-bind OutputTransform can describe
+        // the preview-only viewport, so do not feed it to ImageAnalysis for this session.
+        sessionPreviewOutputTransform=null
+        sessionPreviewTransformReady=mode.selectedItemPosition!=5
         activeStorageLimitMiB=storageLimit.text.toString().toLongOrNull()?.coerceIn(16,2048)?:512
         sessionBufferDurationMs=duration.selectedItem.toString().substringBefore(' ').toLongOrNull()?:1000L
         sessionBufferMaxBytes=(memory.text.toString().toLongOrNull()?:64L)*1024*1024
         sessionPreviewScaleTypeName=preview.scaleType.name
         sessionMotionConfig=detector.config
         sessionGeometrySamples=ConcurrentHashMap.newKeySet()
+        replayRecorder=null;aiDetector.replayRecorder=null
+        if(configuredReplayDurationSeconds>0) {
+            val estimate=ReplayRecordingEstimate.calculate(configuredReplayDurationSeconds,aiDetector.inferenceHz,recordReplayRgbInputs,replayColorFps,recordReplayColorFrames)
+            val required=estimate.totalBytes+32L*1024*1024
+            if(estimate.totalBytes>REPLAY_RECORDER_MAX_BYTES || filesDir.usableSpace<required) {
+                Toast.makeText(this,"Replay non avviato: stima ${"%.0f".format(estimate.totalMiB)} MiB, limite 512 MiB o spazio libero insufficiente",Toast.LENGTH_LONG).show()
+            } else runCatching {
+                ContinuousReplayRecorder(File(filesDir,"replay/$activeSessionId"),activeSessionId,configuredReplayDurationSeconds,
+                    recordReplayRgbInputs,replayConfigurationJson(estimate).toString(),includeColorFrames=recordReplayColorFrames,
+                    colorFps=if(recordReplayColorFrames) replayColorFps else 0) { completedReplay ->
+                    runOnUiThread {
+                        if(replayRecorder?.sessionId==completedReplay.sessionId) aiDetector.replayRecorder=null
+                        Toast.makeText(this,"Replay ${completedReplay.durationNs/1_000_000_000}s · Y ${completedReplay.framesWritten} · colore ${completedReplay.colorFramesWritten} (persi ${completedReplay.colorFramesLost}) · ${completedReplay.bytesWritten/1048576} MiB · ${completedReplay.error ?: completedReplay.directory.absolutePath}",Toast.LENGTH_LONG).show()
+                        if(active) render()
+                    }
+                }.also { replayRecorder=it;aiDetector.replayRecorder=it }
+            }.onFailure { Toast.makeText(this,"Replay non avviato: ${it.message}",Toast.LENGTH_LONG).show() }
+        }
         refreshPreviewOutputTransform();geometryCheckpoint("BEFORE_START")
         val size = when (resolution.selectedItemPosition) { 0 -> android.util.Size(640, 480); 2 -> android.util.Size(1920, 1080); else -> android.util.Size(1280, 720) }
         requestedFps = fps.selectedItem.toString()
@@ -983,29 +1231,58 @@ class MainActivity : ComponentActivity() {
                 } else if (activeMode == 5) {
                     failureStage = "geometry"
                     val plane=img.planes[0]
-                    val actualCrop=NormalizedCrop(img.cropRect.left.toFloat()/img.width,img.cropRect.top.toFloat()/img.height,img.cropRect.right.toFloat()/img.width,img.cropRect.bottom.toFloat()/img.height)
+                    val proxyCrop=proxy.cropRect
+                    val actualCrop=NormalizedCrop(proxyCrop.left.toFloat()/img.width,proxyCrop.top.toFloat()/img.height,proxyCrop.right.toFloat()/img.width,proxyCrop.bottom.toFloat()/img.height)
                     lastObservedCrop=actualCrop
                     lastObservedRotation=imageInfo.rotationDegrees
-                    val previewTransform=sessionPreviewOutputTransform ?: error("Trasformazione PreviewView non disponibile all’avvio sessione")
+                    if(!sessionPreviewTransformReady) error("Trasformazione PreviewView post-bind non ancora disponibile")
+                    val previewTransform=sessionPreviewOutputTransform ?: error("Trasformazione PreviewView post-bind non disponibile")
                     val imageTransform=imageProxyTransformFactory.getOutputTransform(proxy)
-                    val coordinateMapper=CameraXFrameCoordinateMapper(previewTransform,imageTransform,
-                        preview.width.coerceAtLeast(1),preview.height.coerceAtLeast(1),img.width,img.height)
+                    val coordinateMapper=CameraXFrameCoordinateMapper(
+                        preview.width.coerceAtLeast(1),preview.height.coerceAtLeast(1),img.width,img.height,
+                        ImageProxyPixelCrop(proxyCrop.left,proxyCrop.top,proxyCrop.right,proxyCrop.bottom),imageInfo.rotationDegrees)
+                    if(sessionGeometrySamples.size<16) {
+                        val previewMatrix=FloatArray(9);previewTransform.matrix.getValues(previewMatrix)
+                        val imageMatrix=FloatArray(9);imageTransform.matrix.getValues(imageMatrix)
+                        val cameraXRawMatrix=Matrix();CoordinateTransform(previewTransform,imageTransform).transform(cameraXRawMatrix)
+                        val cameraXMatrix=FloatArray(9);cameraXRawMatrix.getValues(cameraXMatrix)
+                        val previewViewport=outputTransformViewPortSize(previewTransform)
+                        val imageViewport=outputTransformViewPortSize(imageTransform)
+                        sessionGeometrySamples.add("frame=$analyzerFrameId|sourceTimestampNs=$sensor|previewPixels=${preview.width}x${preview.height}|imageProxyPixels=${img.width}x${img.height}|imageProxyCropRect=$proxyCrop|androidImageCropRect=${img.cropRect}|imageRotationDegrees=${imageInfo.rotationDegrees}|imageFactoryCropRect=${imageProxyTransformFactory.isUsingCropRect}|imageFactoryRotationDegrees=${imageProxyTransformFactory.isUsingRotationDegrees}|previewOutputViewPort=$previewViewport|imageOutputViewPort=$imageViewport|sharedViewPort=$viewPortDescription|previewMatrix=${previewMatrix.joinToString(",")}|imageMatrix=${imageMatrix.joinToString(",")}|cameraXPreviewToImageMatrix=${cameraXMatrix.joinToString(",")}|normalizedPreviewToImage=${coordinateMapper.normalizedPreviewToImage}")
+                    }
+                    if(diagnosticYCaptureNextSession.compareAndSet(true,false)) captureDiagnosticYFrame(
+                        plane.buffer,plane.rowStride,plane.pixelStride,img.width,img.height,proxyCrop,img.cropRect,imageInfo.rotationDegrees,
+                        previewTransform,imageTransform,analyzerFrameId,sensor,coordinateMapper.normalizedPreviewToImage
+                    )
+                    replayRecorder?.takeIf { it.recording }?.let { recorder ->
+                        val replayMetadata=ReplayFrameMetadata(analyzerFrameId,sensor,img.width,img.height,actualCrop,imageInfo.rotationDegrees,coordinateMapper.normalizedPreviewToImage,analyzerSessionId,
+                            preview.width.coerceAtLeast(1),preview.height.coerceAtLeast(1))
+                        recorder.recordY(plane.buffer,plane.rowStride,plane.pixelStride,img.width,img.height,replayMetadata)
+                        recorder.recordColor(img.planes[0].buffer,img.planes[0].rowStride,img.planes[0].pixelStride,
+                            img.planes[1].buffer,img.planes[1].rowStride,img.planes[1].pixelStride,
+                            img.planes[2].buffer,img.planes[2].rowStride,img.planes[2].pixelStride,
+                            img.width,img.height,replayMetadata,entered)
+                    }
                     if(useAiPersonEngine) {
                         if(aiBenchWindowStartNs==0L) aiBenchWindowStartNs=entered
                         aiBenchCameraFrames++
                         val benchElapsed=entered-aiBenchWindowStartNs
                         if(benchElapsed>=1_000_000_000L) {
                             val c=aiDetector.counters();val seconds=benchElapsed/1e9
-                            android.util.Log.i("GranVolpeBench","window cameraFps=${"%.2f".format(aiBenchCameraFrames/seconds)} inferenceSubmittedPerSec=${"%.2f".format((c.submitted-aiBenchPrevSubmitted)/seconds)} inferenceCompletedPerSec=${"%.2f".format((c.completed-aiBenchPrevCompleted)/seconds)} skippedRate=${c.skippedRate-aiBenchPrevRateSkipped} skippedBusy=${c.skippedBusy-aiBenchPrevBusySkipped} latencyMeanMs=${"%.2f".format(c.meanMs)} latencyP95Ms=${"%.2f".format(c.p95Ms)} preprocessMeanMs=${"%.2f".format(c.preprocessMeanMs)} modelMeanMs=${"%.2f".format(c.modelMeanMs)} postprocessMeanMs=${"%.2f".format(c.postprocessMeanMs)} trackingMeanMs=${"%.2f".format(c.trackingMeanMs)} error=${c.error ?: "none"}")
+                            android.util.Log.i("GranVolpeBench","window cameraFps=${"%.2f".format(aiBenchCameraFrames/seconds)} inferenceSubmittedPerSec=${"%.2f".format((c.submitted-aiBenchPrevSubmitted)/seconds)} inferenceCompletedPerSec=${"%.2f".format((c.completed-aiBenchPrevCompleted)/seconds)} skippedRate=${c.skippedRate-aiBenchPrevRateSkipped} skippedBusy=${c.skippedBusy-aiBenchPrevBusySkipped} frameReplaced=${c.replacedFrames} latencyMeanMs=${"%.2f".format(c.meanMs)} latencyP95Ms=${"%.2f".format(c.p95Ms)} preprocessMeanMs=${"%.2f".format(c.preprocessMeanMs)} modelMeanMs=${"%.2f".format(c.modelMeanMs)} postprocessMeanMs=${"%.2f".format(c.postprocessMeanMs)} trackingMeanMs=${"%.2f".format(c.trackingMeanMs)} traceUpdateMeanNs=${"%.0f".format(aiDetector.traceUpdateMeanNs())} error=${c.error ?: "none"}")
                             aiBenchWindowStartNs=entered;aiBenchCameraFrames=0;aiBenchPrevSubmitted=c.submitted;aiBenchPrevCompleted=c.completed;aiBenchPrevRateSkipped=c.skippedRate;aiBenchPrevBusySkipped=c.skippedBusy
                         }
                         failureStage="ai_copy"
                         val planes=img.planes
+                    if(aiDetector.trackingConfig.visualTrackingEnabled) {
+                        failureStage="visual_luma_copy"
+                        aiDetector.observeLumaFrame(planes[0].buffer, img.width, img.height, planes[0].rowStride, planes[0].pixelStride, sensor)
+                    }
                         aiDetector.submitPlanes(planes[0].buffer,planes[0].rowStride,planes[0].pixelStride,
                             planes[1].buffer,planes[1].rowStride,planes[1].pixelStride,
                             planes[2].buffer,planes[2].rowStride,planes[2].pixelStride,
                             img.width,img.height,sensor,analyzerFrameId,coordinateMapper.normalizedPreviewToImage,
-                            preview.width.coerceAtLeast(1),preview.height.coerceAtLeast(1))
+                            preview.width.coerceAtLeast(1),preview.height.coerceAtLeast(1),entered,analyzerSessionId)
                     } else {
                     val maskNow=SystemClock.elapsedRealtimeNanos();val includeMask=!minimumPerformanceMode && diagnosticViewMode==DiagnosticVisualMode.MOVIMENTO && maskNow-lastMaskBuildNs>=100_000_000L
                     if(includeMask) lastMaskBuildNs=maskNow
@@ -1083,6 +1360,7 @@ class MainActivity : ComponentActivity() {
                 try {
                     proxy.close()
                     callbackDiagnostics.proxiesClosed.incrementAndGet()
+                    if(activeMode==5 && useAiPersonEngine) aiDetector.markProxyClosed(analyzerFrameId,analyzerSessionId,SystemClock.elapsedRealtimeNanos())
                 } catch (error: Throwable) {
                     failed = true
                     callbackDiagnostics.dropReasons["proxy_close"]?.incrementAndGet()
@@ -1159,7 +1437,7 @@ class MainActivity : ComponentActivity() {
         try {
             val sharedViewPort=preview.viewPort
             if(sessionMode==5 && sharedViewPort==null) error("ViewPort PreviewView non disponibile; attendi che la preview sia pronta.")
-            viewPortDescription=sharedViewPort?.toString() ?: "unavailable"
+            viewPortDescription=sharedViewPort?.let { "aspectRatio=${it.aspectRatio},rotation=${it.rotation}" } ?: "unavailable"
             val group=androidx.camera.core.UseCaseGroup.Builder().addUseCase(p).addUseCase(analyzer)
             sharedViewPort?.let { group.setViewPort(it) }
             val camera = provider.bindToLifecycle(this, CameraSelector.DEFAULT_BACK_CAMERA, group.build())
@@ -1170,7 +1448,7 @@ class MainActivity : ComponentActivity() {
             fpsRanges = chars?.joinToString() ?: "non esposti"
             timestampSource = when (c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE)) { CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME -> "REALTIME (boottime)"; CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN -> "UNKNOWN"; else -> "non dichiarato" }
             sourceRealtime = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE) == CameraCharacteristics.SENSOR_INFO_TIMESTAMP_SOURCE_REALTIME
-            preview.post { refreshPreviewOutputTransform();geometryCheckpoint("AFTER_START_BIND") }
+            preview.post { refreshBoundSessionPreviewTransform(0) }
             render()
             preview.post {
                 analyzer.resolutionInfo?.resolution?.let {
@@ -1189,6 +1467,88 @@ class MainActivity : ComponentActivity() {
             status("Avvio CameraX fallito: ${e.message}")
         }
     }
+
+    private fun refreshBoundSessionPreviewTransform(attempt:Int) {
+        if(!active || sessionMode!=5) return
+        refreshPreviewOutputTransform()
+        val bound=previewOutputTransform
+        if(bound!=null && preview.viewPort!=null) {
+            sessionPreviewOutputTransform=bound
+            sessionPreviewTransformReady=true
+            geometryCheckpoint("AFTER_START_BIND")
+            return
+        }
+        if(attempt<20) preview.postDelayed({ refreshBoundSessionPreviewTransform(attempt+1) },50L)
+        else runOnUiThread { operatorStatus.text="Trasformazione CameraX post-bind non disponibile; fermare e riavviare la sessione." }
+    }
+
+    private fun replayConfigurationJson(estimate:ReplayRecordingEstimate):org.json.JSONObject {
+        val ai=aiDetector.trackingConfig
+        val motion=detector.config
+        val line=motion.finishLine
+        return org.json.JSONObject().put("schemaVersion",2).put("replayFormatVersion",2).put("sessionId",activeSessionId).put("appVersion",packageManager.getPackageInfo(packageName,0).versionName)
+            .put("coordinateTransformEncoding","NORMALIZED_PREVIEW_TO_IMAGE_V3")
+            .put("replayDurationSeconds",configuredReplayDurationSeconds).put("includeAiRgbInputs",recordReplayRgbInputs)
+            .put("includeColorFrames",recordReplayColorFrames).put("colorFormat","I420").put("colorFrameSize",org.json.JSONArray(listOf(REPLAY_COLOR_WIDTH,REPLAY_COLOR_HEIGHT)))
+            .put("colorFpsRequested",if(recordReplayColorFrames) replayColorFps else 0).put("yFpsRequested",30)
+            .put("colorSamplingPolicy","cumulative monotonic deadlines; at most one source frame per deadline; no frame duplication")
+            .put("colorSampleIntervalNs",if(recordReplayColorFrames) 1_000_000_000L/replayColorFps else 0L)
+            .put("estimatedBytes",estimate.totalBytes).put("maximumBytes",REPLAY_RECORDER_MAX_BYTES)
+            .put("liveDetector",aiDetector.detectorModel.name).put("scheduler",aiDetector.schedulerMode.name)
+            .put("trackingProfile",if(aiDetector.trackingConfig.byteTrackTwoStageEnabled) "H" else "STANDARD")
+            .put("photoProfile",PhotoProfile.entries.getOrNull(photoProfile.selectedItemPosition)?.name ?: "CUSTOM")
+            .put("photoOffsetsMs",org.json.JSONArray(activePhotoOffsets.toList()))
+            .put("camera",org.json.JSONObject().put("requestedResolution",resolution.selectedItem.toString()).put("requestedFps",fps.selectedItem.toString())
+                .put("previewScaleType",preview.scaleType.name).put("analysisYWidth",REPLAY_Y_WIDTH).put("analysisYHeight",REPLAY_Y_HEIGHT))
+            .put("geometry",org.json.JSONObject().put("roi",org.json.JSONArray(listOf(motion.zone.left,motion.zone.top,motion.zone.right,motion.zone.bottom)))
+                .put("finishLineA",org.json.JSONArray(listOf(line.a.x,line.a.y))).put("finishLineB",org.json.JSONArray(listOf(line.b.x,line.b.y)))
+                .put("validSide",line.validSide).put("crossingMode",motion.crossingMode.name).put("direction",motion.direction.name))
+            .put("motionConfig",org.json.JSONObject().put("sensitivity",motion.sensitivity).put("minimumAreaPercent",motion.minimumAreaPercent)
+                .put("sampleStep",motion.sampleStep).put("cellSize",motion.cellSize).put("confirmationFrames",motion.confirmationFrames)
+                .put("lowerReferencePercent",motion.lowerReferencePercent).put("lineHysteresis",motion.lineHysteresis))
+            .put("aiTrackingConfig",org.json.JSONObject().put("createConfidence",ai.createConfidence).put("maintainConfidence",ai.maintainConfidence)
+                .put("candidateConfidence",ai.candidateConfidence).put("minArea",ai.minArea).put("maxArea",ai.maxArea).put("minHeight",ai.minHeight)
+                .put("maxAspectRatio",ai.maxAspectRatio).put("maxTrackAgeNs",ai.maxTrackAgeNs).put("confirmationHits",ai.confirmationHits)
+                .put("hysteresis",ai.hysteresis).put("stableSideHits",ai.stableSideHits).put("maxCrossingIntervalNs",ai.maxCrossingIntervalNs)
+                .put("referenceMode",ai.referenceMode.name).put("torsoPercent",ai.torsoPercent).put("referenceDimensionJumpRatio",ai.referenceDimensionJumpRatio)
+                .put("referenceJumpFloor",ai.referenceJumpFloor).put("referenceDimensionJumpRatioTight",ai.referenceDimensionJumpRatioTight)
+                .put("globalAssignmentEnabled",ai.globalAssignmentEnabled).put("replayTentativeHistory",ai.replayTentativeHistory)
+                .put("visualTrackingEnabled",ai.visualTrackingEnabled).put("referenceExtremeJumpFloor",ai.referenceExtremeJumpFloor)
+                .put("tightReferenceOutlierGuardEnabled",ai.tightReferenceOutlierGuardEnabled)
+                .put("byteTrackTwoStageEnabled",ai.byteTrackTwoStageEnabled).put("lostTrackReassociationEnabled",ai.lostTrackReassociationEnabled)
+                .put("edgeAdaptiveConfirmationEnabled",ai.edgeAdaptiveConfirmationEnabled).put("identityContinuityGuardEnabled",ai.identityContinuityGuardEnabled)
+                .put("maxReassociationAgeNs",ai.maxReassociationAgeNs).put("edgeAdaptiveStartY",ai.edgeAdaptiveStartY)
+                .put("edgeAdaptiveMinimumHits",ai.edgeAdaptiveMinimumHits).put("edgeAdaptiveMinimumSpanNs",ai.edgeAdaptiveMinimumSpanNs))
+    }
+
+    private fun replayStatusSuffix():String {
+        val recorder=replayRecorder ?: return ""
+        val s=recorder.status()
+        val elapsed=(s.durationNs/1_000_000_000L).coerceAtLeast(0L)
+        val target=(s.targetDurationNs/1_000_000_000L)
+        if(s.recording) {
+            val remaining=(target-elapsed).coerceAtLeast(0L)
+            return "REC %02d:%02d".format(remaining/60,remaining%60)
+        }
+        return if(s.complete) "REPLAY COMPLETATO" else "REPLAY IN CHIUSURA"
+    }
+
+    private fun operatorStatusSummary(cameraFps:Double,aiFps:Double):String {
+        val model=if(!useAiPersonEngine) "CLASSICO" else when(aiDetector.detectorModel) {
+            AiDetectorModel.SSD_MOBILENET_V1 -> "SSD MobileNet"
+            AiDetectorModel.EFFICIENTDET_LITE0_INT8 -> "EfficientDet"
+        }
+        val replay=replayStatusSuffix().ifEmpty { "REC OFF" }
+        val arrivals=confirmedEvents.get()+ambiguousEvents.get()+uncertainEvents.get()
+        return "ATTIVO · $model · CAM ${"%.1f".format(cameraFps)} FPS · AI ${"%.1f".format(aiFps)}/s\nARRIVI $arrivals · VERIFICA ${uncertainEvents.get()} · $replay"
+    }
+
+    private fun showArrivalFeedback(uncertain:Boolean) {
+        val generation=arrivalFeedbackGeneration.incrementAndGet()
+        operatorStatus.setBackgroundColor(if(uncertain) 0x55ff9800 else 0x5532cd65)
+        operatorStatus.postDelayed({ if(arrivalFeedbackGeneration.get()==generation) operatorStatus.background=null },500L)
+    }
+
     private fun setTreeEnabled(view:View,enabled:Boolean) {
         view.isEnabled=enabled
         if(view is android.view.ViewGroup) for(i in 0 until view.childCount) setTreeEnabled(view.getChildAt(i),enabled)
@@ -1223,6 +1583,7 @@ class MainActivity : ComponentActivity() {
         if (!active) { afterDrain(); return }
         if (sessionState == SessionLifecycleState.STOPPING || !sessionLifecycle.requestStop(sessionGeneration)) return
         if(useAiPersonEngine) aiDetector.invalidatePendingResults()
+        replayRecorder?.finish();aiDetector.replayRecorder=null
         if(mode.selectedItemPosition==5) autoDetecting=false
         active = false
         sessionState = SessionLifecycleState.STOPPING
@@ -1261,6 +1622,10 @@ class MainActivity : ComponentActivity() {
                         frozenProcessed=(finalSessionSnapshot?.diagnostics?.processed?.minus(startProcessed) ?: 0L).coerceAtLeast(0L)
                         render()
                         finalSessionSnapshot=finalSessionSnapshot?.copy(summary=panel.text?.toString().orEmpty())
+                        eventIoExecutor.execute {
+                            aiDetector.awaitIdle(5_000)
+                            getExternalFilesDir("diagnostics")?.let { root -> runCatching { aiDetector.writePipelineTrace(File(root,stopGeneration)) } }
+                        }
                     }
                     afterDrain()
                     stopping = false
@@ -1268,6 +1633,7 @@ class MainActivity : ComponentActivity() {
                     stopButton.text=if(sessionMode==5) "STOP" else "Arresta"
                     requestedOrientation=android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
                     motionOverlay.interactionEnabled=true
+                    aiOverlay.finishLine=detector.config.finishLine
                     mode.isEnabled=true;resolution.isEnabled=true;fps.isEnabled=true;duration.isEnabled=true;bufferType.isEnabled=true;memory.isEnabled=true;photoProfile.isEnabled=true
                     setTreeEnabled(motionControls,true)
                     if(sessionMode==5) { configureFinishLineButton.isEnabled=true;confirmFinishLineButton.isEnabled=false;bindPreviewOnly() }
@@ -1332,7 +1698,7 @@ class MainActivity : ComponentActivity() {
     )
     private data class FrozenPhotoRequest(val offsetMs:Int,val requestedTimestampNs:Long,val selectedTimestampNs:Long?,val frameId:Long?,
         val effectiveOffsetMs:Double?,val errorMs:Double?,val status:PhotoRequestStatus,val reason:PhotoFailureReason?,val jpegNs:Long?,val reused:Boolean)
-    private data class FrozenSessionEvent(val sequence:Long,val source:MotionEvent,val photos:List<StoredPhoto>,val requests:List<FrozenPhotoRequest>)
+    private data class FrozenSessionEvent(val sequence:Long,val source:MotionEvent,val photos:List<StoredPhoto>,val requests:List<FrozenPhotoRequest>,val sessionId:String,val crossingId:String?)
     private data class FrozenSessionSnapshot(
         val sessionId:String,val startedUtcMs:Long,val durationNs:Long,val diagnostics:DiagnosticsSnapshot,
         val config:MotionConfig,val geometrySamples:List<String>,val mode:Int,
@@ -1362,7 +1728,7 @@ class MainActivity : ComponentActivity() {
                 d.copy(regions=ImmutableSnapshot.list(d.regions.map { it.copy(trajectory=ImmutableSnapshot.list(it.trajectory)) }),events=ImmutableSnapshot.list(d.events.map { it.copy(trackIds=ImmutableSnapshot.list(it.trackIds)) }))
             }) })
             val requests=ImmutableSnapshot.list(e.requests.map { r -> FrozenPhotoRequest(r.offsetMs,r.requestedTimestampNs,r.selectedTimestampNs,r.frameId,r.effectiveOffsetMs,r.errorMs,r.status,r.reason,r.jpegNs,r.reused) })
-            FrozenSessionEvent(e.sequence,source,photos,requests)
+            FrozenSessionEvent(e.sequence,source,photos,requests,e.sessionId,e.crossingId)
         }) }
         return FrozenSessionSnapshot(activeSessionId,sessionStartedUtcMs,frozenDurationNs,diagnostic,
             sessionMotionConfig ?: detector.config,ImmutableSnapshot.list(sessionGeometrySamples.toList().sorted()),sessionMode,
@@ -1519,6 +1885,9 @@ class MainActivity : ComponentActivity() {
     private fun showAiAdvancedSettings() {
         val cfg=aiDetector.trackingConfig
         val body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;setPadding(dp(18),dp(8),dp(18),dp(4)) }
+        body.addView(TextView(this).apply { text="Detector persone · ${aiDetector.detectorModel.displayName}" })
+        val detectorModel=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,AiDetectorModel.entries.map { it.displayName });setSelection(aiDetector.detectorModel.ordinal);body.addView(this) }
+        body.addView(TextView(this).apply { text="Il cambio di detector si applica al prossimo avvio dell’app." })
         fun field(title:String,value:String,decimal:Boolean=false):EditText {
             body.addView(TextView(this).apply { text=title })
             return EditText(this).apply { setText(value);inputType=if(decimal) android.text.InputType.TYPE_CLASS_NUMBER or android.text.InputType.TYPE_NUMBER_FLAG_DECIMAL else android.text.InputType.TYPE_CLASS_NUMBER;body.addView(this) }
@@ -1538,6 +1907,43 @@ class MainActivity : ComponentActivity() {
         val torso=field("Percentuale stimata busto (${cfg.torsoPercent})",cfg.torsoPercent.toString(),true)
         body.addView(TextView(this).apply { text="Punto di riferimento" })
         val ref=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,AiReferenceMode.entries.map { it.name });setSelection(cfg.referenceMode.ordinal);body.addView(this) }
+        val globalAssignment=CheckBox(this).apply { text="ASSOCIAZIONE GLOBALE 1:1 (A/B diagnostico)";isChecked=cfg.globalAssignmentEnabled;body.addView(this) }
+        val replayTentative=CheckBox(this).apply { text="RECUPERO CROSSING DOPO CONFERMA (sperimentale)";isChecked=cfg.replayTentativeHistory;body.addView(this) }
+        body.addView(TextView(this).apply { text="TRACKING";setTypeface(typeface,android.graphics.Typeface.BOLD) })
+        val trackingMode=RadioGroup(this).apply { orientation=RadioGroup.VERTICAL }
+        val geometricMode=RadioButton(this).apply { text="AI GEOMETRICO";id=View.generateViewId() }
+        val hybridMode=RadioButton(this).apply { text="AI IBRIDO · tracking Y sperimentale";id=View.generateViewId() }
+        trackingMode.addView(geometricMode);trackingMode.addView(hybridMode);trackingMode.check(if(cfg.visualTrackingEnabled) hybridMode.id else geometricMode.id);body.addView(trackingMode)
+        val tightReferenceGuard=CheckBox(this).apply { text="GUARD STRETTO SALTO RIFERIMENTO / DIMENSIONE (A/B diagnostico)";isChecked=cfg.tightReferenceOutlierGuardEnabled;body.addView(this) }
+        body.addView(TextView(this).apply { text="PROFILO TRACKING";setTypeface(typeface,android.graphics.Typeface.BOLD) })
+        val standardTracking=RadioButton(this).apply { text="TRACKING STANDARD";id=View.generateViewId() }
+        val twoStageTracking=RadioButton(this).apply { text="TRACKING DUE STADI · H (sperimentale)";id=View.generateViewId() }
+        val trackingH=RadioGroup(this).apply { orientation=RadioGroup.VERTICAL;addView(standardTracking);addView(twoStageTracking);check(if(cfg.byteTrackTwoStageEnabled) twoStageTracking.id else standardTracking.id);body.addView(this) }
+        body.addView(TextView(this).apply { text="SCHEDULER AI";setTypeface(typeface,android.graphics.Typeface.BOLD) })
+        val scheduler=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,AiSchedulerMode.entries.map { it.label });setSelection(aiDetector.schedulerMode.ordinal);body.addView(this) }
+        val reassociation=CheckBox(this).apply { text="RIASSOCIAZIONE tracce confermate perse (sperimentale)";isChecked=cfg.lostTrackReassociationEnabled;body.addView(this) }
+        val edgeAdaptive=CheckBox(this).apply { text="CONFERMA ADATTIVA crossing vicino al bordo (sperimentale)";isChecked=cfg.edgeAdaptiveConfirmationEnabled;body.addView(this) }
+        val continuityGuard=CheckBox(this).apply { text="GUARD continuità identità / scala / direzione (sperimentale)";isChecked=cfg.identityContinuityGuardEnabled;body.addView(this) }
+        body.addView(TextView(this).apply { text="REGISTRAZIONE REPLAY";setTypeface(typeface,android.graphics.Typeface.BOLD) })
+        val replayDurations=listOf(0,30,60,120)
+        val replayDuration=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,listOf("OFF","30 s","60 s","120 s"));setSelection(replayDurations.indexOf(configuredReplayDurationSeconds).coerceAtLeast(0));body.addView(this) }
+        val replayColor=CheckBox(this).apply { text="REPLAY COLORE + Y · frame sorgente comune ai detector";isChecked=recordReplayColorFrames;body.addView(this) }
+        body.addView(TextView(this).apply { text="Frequenza colore" })
+        val colorRates=listOf(10,15,30)
+        val replayColorRate=Spinner(this).apply { adapter=ArrayAdapter(this@MainActivity,android.R.layout.simple_spinner_dropdown_item,colorRates.map { "$it FPS" });setSelection(colorRates.indexOf(replayColorFps).coerceAtLeast(0));isEnabled=recordReplayColorFrames;body.addView(this) }
+        val replayEstimate=TextView(this).apply { body.addView(this) }
+        fun updateReplayEstimate() {
+            val seconds=replayDurations[replayDuration.selectedItemPosition]
+            if(seconds==0) { replayEstimate.text="Stima spazio replay: non attivo";return }
+            val includeColor=replayColor.isChecked
+            val estimate=ReplayRecordingEstimate.calculate(seconds,aiDetector.inferenceHz,recordReplayRgbInputs,colorRates[replayColorRate.selectedItemPosition],includeColor)
+            val free=filesDir.usableSpace/1048576.0
+            replayEstimate.text="Stima non compressa: Y ${"%.1f".format(estimate.yBytes/1048576.0)} MiB · colore ${"%.1f".format(estimate.colorBytes/1048576.0)} MiB${if(recordReplayRgbInputs) " · tensor legacy ${"%.1f".format(estimate.rgbBytes/1048576.0)} MiB" else ""} · totale ${"%.1f".format(estimate.totalMiB)} MiB · libero ${"%.0f".format(free)} MiB · durata $seconds s${if(estimate.totalBytes>REPLAY_RECORDER_MAX_BYTES || estimate.totalBytes+32L*1024*1024>filesDir.usableSpace) " · spazio insufficiente o oltre limite" else ""}"
+        }
+        replayDuration.onItemSelectedListener=simpleSelection { updateReplayEstimate() }
+        replayColor.setOnCheckedChangeListener { _,checked-> replayColorRate.isEnabled=checked;updateReplayEstimate() }
+        replayColorRate.onItemSelectedListener=simpleSelection { updateReplayEstimate() }
+        updateReplayEstimate()
         val sound=CheckBox(this).apply { text="Conferma sonora ON";isChecked=arrivalCueRouter.enabled;body.addView(this) }
         val double=CheckBox(this).apply { text="Doppio bip per arrivo da verificare";isChecked=arrivalCueRouter.doubleBeepEnabled;body.addView(this) }
         val volume=field("Volume relativo, 0–100",arrivalCueRouter.volumePercent.toString())
@@ -1549,14 +1955,29 @@ class MainActivity : ComponentActivity() {
                         createConfidence=create.text.toString().toFloat(),maintainConfidence=maintain.text.toString().toFloat(),candidateConfidence=candidate.text.toString().toFloat(),
                         minArea=minArea.text.toString().toFloat(),maxArea=maxArea.text.toString().toFloat(),minHeight=minHeight.text.toString().toFloat(),maxAspectRatio=maxAspect.text.toString().toFloat(),
                         maxTrackAgeNs=retention.text.toString().toLong()*1_000_000L,confirmationHits=confirmationHits.text.toString().toInt(),hysteresis=hysteresis.text.toString().toFloat(),stableSideHits=stableHits.text.toString().toInt(),
-                        maxCrossingIntervalNs=interval.text.toString().toLong()*1_000_000L,referenceMode=AiReferenceMode.entries[ref.selectedItemPosition],torsoPercent=torso.text.toString().toFloat())
+                        maxCrossingIntervalNs=interval.text.toString().toLong()*1_000_000L,referenceMode=AiReferenceMode.entries[ref.selectedItemPosition],torsoPercent=torso.text.toString().toFloat(),
+                        globalAssignmentEnabled=globalAssignment.isChecked,replayTentativeHistory=replayTentative.isChecked,visualTrackingEnabled=trackingMode.checkedRadioButtonId==hybridMode.id,
+                        tightReferenceOutlierGuardEnabled=tightReferenceGuard.isChecked,byteTrackTwoStageEnabled=trackingH.checkedRadioButtonId==twoStageTracking.id,
+                        lostTrackReassociationEnabled=reassociation.isChecked,edgeAdaptiveConfirmationEnabled=edgeAdaptive.isChecked,
+                        identityContinuityGuardEnabled=continuityGuard.isChecked)
                     aiDetector.trackingConfig=next;arrivalCueRouter.enabled=sound.isChecked;arrivalCueRouter.doubleBeepEnabled=double.isChecked;arrivalCueRouter.volumePercent=volume.text.toString().toInt().coerceIn(0,100)
+                    aiDetector.schedulerMode=AiSchedulerMode.entries[scheduler.selectedItemPosition]
                     preferences.edit().putString("aiCreateConfidence",next.createConfidence.toString()).putString("aiMaintainConfidence",next.maintainConfidence.toString())
                         .putString("aiCandidateConfidence",next.candidateConfidence.toString()).putString("aiMinArea",next.minArea.toString()).putString("aiMaxArea",next.maxArea.toString()).putString("aiMinHeight",next.minHeight.toString())
                         .putString("aiMaxAspect",next.maxAspectRatio.toString()).putLong("aiTrackRetentionMs",next.maxTrackAgeNs/1_000_000).putInt("aiConfirmationHits",next.confirmationHits).putString("aiHysteresis",next.hysteresis.toString()).putInt("aiStableSideHits",next.stableSideHits)
                         .putLong("aiMaxCrossingIntervalMs",next.maxCrossingIntervalNs/1_000_000).putString("aiReferenceMode",next.referenceMode.name)
-                        .putString("aiTorsoPercent",next.torsoPercent.toString()).putBoolean("arrivalSoundEnabled",arrivalCueRouter.enabled).putBoolean("arrivalDoubleBeep",arrivalCueRouter.doubleBeepEnabled).putInt("arrivalSoundVolume",arrivalCueRouter.volumePercent).apply()
-                    status("Parametri AI salvati")
+                        .putString("aiTorsoPercent",next.torsoPercent.toString()).putBoolean("aiGlobalAssignment",next.globalAssignmentEnabled).putBoolean("aiReplayTentativeHistory",next.replayTentativeHistory).putBoolean("aiVisualTracking",next.visualTrackingEnabled)
+                        .putInt("replayDurationSeconds",replayDurations[replayDuration.selectedItemPosition]).putBoolean("replayRgbInputs",recordReplayRgbInputs)
+                        .putBoolean("replayColorFrames",replayColor.isChecked).putInt("replayColorFps",colorRates[replayColorRate.selectedItemPosition])
+                        .putBoolean("aiTightReferenceOutlierGuard",next.tightReferenceOutlierGuardEnabled)
+                        .putBoolean("aiByteTrackTwoStage",next.byteTrackTwoStageEnabled).putBoolean("aiLostTrackReassociation",next.lostTrackReassociationEnabled)
+                        .putString("aiSchedulerMode",aiDetector.schedulerMode.name)
+                        .putBoolean("aiEdgeAdaptiveConfirmation",next.edgeAdaptiveConfirmationEnabled).putBoolean("aiIdentityContinuityGuard",next.identityContinuityGuardEnabled)
+                        .putBoolean("arrivalSoundEnabled",arrivalCueRouter.enabled).putBoolean("arrivalDoubleBeep",arrivalCueRouter.doubleBeepEnabled).putInt("arrivalSoundVolume",arrivalCueRouter.volumePercent)
+                        .putString("aiDetectorModel",AiDetectorModel.entries[detectorModel.selectedItemPosition].name).apply()
+                    configuredReplayDurationSeconds=replayDurations[replayDuration.selectedItemPosition];recordReplayColorFrames=replayColor.isChecked
+                    replayColorFps=colorRates[replayColorRate.selectedItemPosition]
+                    status("Parametri salvati · detector applicato al prossimo avvio")
                 }.onFailure { Toast.makeText(this,"Parametri non validi: ${it.message}",Toast.LENGTH_LONG).show() }
             }.show()
     }
@@ -1565,7 +1986,7 @@ class MainActivity : ComponentActivity() {
     private fun parsePhotoOffsets(): List<Int> = photoOffsets.text.toString().split(',').mapNotNull { it.trim().toIntOrNull() }
         .filter { it in -1000..1000 }.distinct().take(9).ifEmpty { listOf(-300,-150,0,150,300) }
 
-    private fun acceptMotionEvent(source: MotionEvent, currentSensorTimestampNs: Long) {
+    private fun acceptMotionEvent(source: MotionEvent, currentSensorTimestampNs: Long, crossingId:String?=null) {
         val sequence=eventSequence.incrementAndGet()
         val relative=(source.eventTimestampNs-startSensorTimestampNs).coerceAtLeast(0)
         val kind=when(source.classification) {
@@ -1575,7 +1996,7 @@ class MainActivity : ComponentActivity() {
         }
         val profile=photoProfile.selectedItemPosition.takeIf { it in PhotoProfile.entries.indices }?.let { PhotoProfile.entries[it].name } ?: "Personalizzato"
         val record=StoredMotionEvent(sequence,source,relative,kind,source.direction,source.intensity,source.regions,
-            source.classification != MotionClassification.SINGLE_PASS, photoProfile=profile,confirmationTimestampNs=currentSensorTimestampNs,sessionId=activeSessionId,sessionStartedUtcMs=sessionStartedUtcMs)
+            source.classification != MotionClassification.SINGLE_PASS, photoProfile=profile,confirmationTimestampNs=currentSensorTimestampNs,sessionId=activeSessionId,sessionStartedUtcMs=sessionStartedUtcMs,crossingId=crossingId)
         PhotoCapturePolicy.prioritizeOffsets(activePhotoOffsets)
             .forEach { record.requests.add(StoredPhotoRequest(it,source.eventTimestampNs+it*1_000_000L)) }
         synchronized(eventLock) {
@@ -1719,11 +2140,28 @@ class MainActivity : ComponentActivity() {
             }
         } catch(_:java.util.concurrent.RejectedExecutionException) { eventSavePending.set(false) }
     }
+    private fun timedTrackBoxToJson(value:TimedTrackBox?):org.json.JSONObject = if(value==null) {
+        org.json.JSONObject().put("origin",TrackBoxOrigin.UNAVAILABLE.name).put("box",org.json.JSONObject.NULL)
+    } else org.json.JSONObject().put("origin",value.origin.name)
+        .put("box",value.box?.let { org.json.JSONArray(listOf(it.left,it.top,it.right,it.bottom)) } ?: org.json.JSONObject.NULL)
+        .put("timestampNs",value.timestampNs).put("frameIds",org.json.JSONArray(value.frameIds))
+        .put("sourceTimestampsNs",org.json.JSONArray(value.sourceTimestampsNs))
+    private fun timedTrackBoxFromJson(json:org.json.JSONObject?):TimedTrackBox? {
+        if(json==null || json.isNull("box")) return null
+        val boxJson=json.optJSONArray("box") ?: return null
+        if(boxJson.length()<4) return null
+        val box=runCatching { NormalizedZone(boxJson.getDouble(0).toFloat(),boxJson.getDouble(1).toFloat(),boxJson.getDouble(2).toFloat(),boxJson.getDouble(3).toFloat()) }.getOrNull() ?: return null
+        val frames=json.optJSONArray("frameIds") ?: org.json.JSONArray()
+        val timestamps=json.optJSONArray("sourceTimestampsNs") ?: org.json.JSONArray()
+        return TimedTrackBox(box,runCatching { TrackBoxOrigin.valueOf(json.optString("origin")) }.getOrDefault(TrackBoxOrigin.UNAVAILABLE),
+            json.optLong("timestampNs"),List(frames.length()) { frames.optLong(it) },List(timestamps.length()) { timestamps.optLong(it) })
+    }
     private fun persistEvents(snapshot:List<StoredMotionEvent>) {
         try {
             val array=org.json.JSONArray()
             for(e in snapshot) {
                 val obj=org.json.JSONObject().put("sequence",e.sequence).put("relativeNs",e.relativeNs).put("kind",e.kind)
+                    .put("stableEventId","${e.sessionId}:${e.sequence}").put("crossingId",e.crossingId ?: org.json.JSONObject.NULL)
                     .put("direction",e.direction.name).put("intensity",e.intensity).put("regionCount",e.regionCount)
                     .put("ambiguous",e.ambiguous).put("eventTimestampNs",e.source.eventTimestampNs)
                     .put("firstFrameTimestampNs",e.source.firstFrameTimestampNs).put("secondFrameTimestampNs",e.source.secondFrameTimestampNs).put("missing",e.missing)
@@ -1734,6 +2172,8 @@ class MainActivity : ComponentActivity() {
                     .put("previousSide",e.source.previousSide).put("nextSide",e.source.nextSide).put("distanceBefore",e.source.distanceBefore).put("distanceAfter",e.source.distanceAfter)
                     .put("crossingX",e.source.crossingX).put("crossingY",e.source.crossingY).put("uncertaintyReason",e.source.uncertaintyReason ?: org.json.JSONObject.NULL)
                     .put("trackBox",e.source.trackBox?.let { org.json.JSONArray(listOf(it.left,it.top,it.right,it.bottom)) } ?: org.json.JSONObject.NULL)
+                    .put("crossingTrackBox",timedTrackBoxToJson(e.source.crossingTrackBox))
+                    .put("confirmationTrackBox",timedTrackBoxToJson(e.source.confirmationTrackBox))
                 val photos=org.json.JSONArray()
                 for(p in e.photos) photos.put(org.json.JSONObject().put("offsetMs",p.offsetMs).put("requestedTimestampNs",p.requestedTimestampNs)
                     .put("frameId",p.frameId).put("frameTimestampNs",p.frameTimestampNs).put("effectiveOffsetMs",p.effectiveOffsetMs)
@@ -1758,8 +2198,8 @@ class MainActivity : ComponentActivity() {
                 val o=array.getJSONObject(i); val classification=runCatching { MotionClassification.valueOf(o.optString("classification")) }.getOrDefault(if(o.optBoolean("ambiguous")) MotionClassification.UNCERTAIN else MotionClassification.SINGLE_PASS)
                 val trackArray=o.optJSONArray("trackIds") ?: org.json.JSONArray();val trackIds=(0 until trackArray.length()).mapNotNull { trackArray.optLong(it).takeIf { id -> id>0 } }
                 val trackBoxJson=o.optJSONArray("trackBox");val trackBox=if(trackBoxJson!=null && trackBoxJson.length()>=4) runCatching { NormalizedZone(trackBoxJson.getDouble(0).toFloat(),trackBoxJson.getDouble(1).toFloat(),trackBoxJson.getDouble(2).toFloat(),trackBoxJson.getDouble(3).toFloat()) }.getOrNull() else null
-                val source=MotionEvent(o.getLong("sequence"),o.getLong("eventTimestampNs"),o.getLong("firstFrameTimestampNs"),o.getLong("secondFrameTimestampNs"),MotionDirection.valueOf(o.getString("direction")),o.getDouble("intensity"),o.getInt("regionCount"),o.getBoolean("ambiguous"),classification,o.optString("classificationReason"),o.optDouble("crossingX",.5).toFloat(),o.optDouble("crossingY",.5).toFloat(),trackIds,runCatching { TrackState.valueOf(o.optString("trackState")) }.getOrDefault(TrackState.CROSSED),o.optBoolean("reassociated"),o.optBoolean("crossedValidWay",true),runCatching { ReferencePointKind.valueOf(o.optString("referenceKind")) }.getOrDefault(ReferencePointKind.CENTROID_FALLBACK),o.optInt("previousSide"),o.optInt("nextSide"),o.optDouble("distanceBefore").toFloat(),o.optDouble("distanceAfter").toFloat(),trackBox,o.optString("uncertaintyReason").takeIf { it.isNotBlank() })
-                val oldSession=o.optString("sessionId").isBlank();val e=StoredMotionEvent(o.getLong("sequence"),source,o.getLong("relativeNs"),o.getString("kind"),source.direction,source.intensity,source.regions,source.ambiguous,missing=o.optInt("missing"),photoProfile=o.optString("photoProfile","STANDARD"),confirmationTimestampNs=o.optLong("confirmationTimestampNs",source.secondFrameTimestampNs),arrivalRank=o.optInt("arrivalRank",i+1),orderUncertain=o.optBoolean("orderUncertain")||oldSession,sessionId=if(oldSession)"legacy-${o.getLong("sequence")}" else o.getString("sessionId"),sessionStartedUtcMs=o.optLong("sessionStartedUtcMs",0))
+                val source=MotionEvent(o.getLong("sequence"),o.getLong("eventTimestampNs"),o.getLong("firstFrameTimestampNs"),o.getLong("secondFrameTimestampNs"),MotionDirection.valueOf(o.getString("direction")),o.getDouble("intensity"),o.getInt("regionCount"),o.getBoolean("ambiguous"),classification,o.optString("classificationReason"),o.optDouble("crossingX",.5).toFloat(),o.optDouble("crossingY",.5).toFloat(),trackIds,runCatching { TrackState.valueOf(o.optString("trackState")) }.getOrDefault(TrackState.CROSSED),o.optBoolean("reassociated"),o.optBoolean("crossedValidWay",true),runCatching { ReferencePointKind.valueOf(o.optString("referenceKind")) }.getOrDefault(ReferencePointKind.CENTROID_FALLBACK),o.optInt("previousSide"),o.optInt("nextSide"),o.optDouble("distanceBefore").toFloat(),o.optDouble("distanceAfter").toFloat(),trackBox,o.optString("uncertaintyReason").takeIf { it.isNotBlank() },timedTrackBoxFromJson(o.optJSONObject("crossingTrackBox")),timedTrackBoxFromJson(o.optJSONObject("confirmationTrackBox")))
+                val oldSession=o.optString("sessionId").isBlank();val e=StoredMotionEvent(o.getLong("sequence"),source,o.getLong("relativeNs"),o.getString("kind"),source.direction,source.intensity,source.regions,source.ambiguous,missing=o.optInt("missing"),photoProfile=o.optString("photoProfile","STANDARD"),confirmationTimestampNs=o.optLong("confirmationTimestampNs",source.secondFrameTimestampNs),arrivalRank=o.optInt("arrivalRank",i+1),orderUncertain=o.optBoolean("orderUncertain")||oldSession,sessionId=if(oldSession)"legacy-${o.getLong("sequence")}" else o.getString("sessionId"),sessionStartedUtcMs=o.optLong("sessionStartedUtcMs",0),crossingId=o.optString("crossingId").takeIf { it.isNotBlank() })
                 val photos=o.getJSONArray("photos")
                 for(j in 0 until photos.length()) { val p=photos.getJSONObject(j); val fileRef=File(eventImageDirectory,p.getString("file")); if(fileRef.exists()) e.photos.add(StoredPhoto(p.getInt("offsetMs"),p.getLong("requestedTimestampNs"),p.getLong("frameId"),p.getLong("frameTimestampNs"),p.getDouble("effectiveOffsetMs"),p.getDouble("errorMs"),p.getLong("jpegNs"),fileRef,p.optBoolean("reused"),if(p.isNull("diagnostic")) null else readDiagnostic(p.getJSONObject("diagnostic")),p.optLong("jpegCompletedElapsedNs"),runCatching { PhotoPurpose.valueOf(p.optString("purpose")) }.getOrDefault(PhotoPurpose.PASSAGE))) }
                 val requests=o.optJSONArray("requests") ?: org.json.JSONArray()
@@ -1990,8 +2430,11 @@ class MainActivity : ComponentActivity() {
             val current=synchronized(statsLock) { Triple(received,processed,appDrops) }
             val elapsed=(now-sessionStart).coerceAtLeast(0L)
             val fpsNow=if(elapsed>0) current.second*1e9/elapsed else 0.0
+            val seconds=elapsed/1e9
+            val cameraFpsNow=if(seconds>0) current.first/seconds else 0.0
+            val aiFpsNow=if(seconds>0) aiDetector.counters().completed/seconds else 0.0
             panel.text="Acquisizione attiva · sessione=$activeSessionId · ricevuti=${current.first} elaborati=${current.second} scarti=${current.third} · durata=${formatMillis(elapsed)} · FPS=${formatFps(fpsNow)} · eventi=${confirmedEvents.get()+ambiguousEvents.get()+uncertainEvents.get()} · foto=${imagesObtained.get()}/${imageRequests.get()} pendenti=${photoSlots.inFlight()}"
-            operatorStatus.text="ATTIVO · arrivi ${confirmedEvents.get()+ambiguousEvents.get()+uncertainEvents.get()} · ${formatFps(fpsNow)} FPS · ${formatMillis(elapsed)}"
+            operatorStatus.text=operatorStatusSummary(cameraFpsNow,aiFpsNow)
             return
         }
         if (mode.selectedItemPosition == 5 && !detailedDiagnostics) {
@@ -2044,7 +2487,7 @@ class MainActivity : ComponentActivity() {
             append("Movimento analisi media=${motionStats?.let { formatMillis(it.mean) } ?: "n/d"} P95=${motionStats?.let { formatMillis(it.p95) } ?: "n/d"} max=${motionStats?.let { formatMillis(it.max) } ?: "n/d"} · candidati=${candidateEvents.get()} confermati=${confirmedEvents.get()} ambigui=${ambiguousEvents.get()} regioniScartate=${droppedMotionRegions.get()} · immagini richieste/ottenute=${imageRequests.get()}/${imagesObtained.get()} mancanti=${missingImages.get()}\n")
             if(useAiPersonEngine) {
                 val ai=aiDetector.counters();val latest=synchronized(aiHistoryLock) { aiFrameHistory.lastOrNull() }
-                append("AI TFLite requested=${aiDetector.inferenceHz}/s completate=${ai.completed} (~${"%.2f".format(ai.completed/activeSec.coerceAtLeast(.001))}/s) mean=${formatMillis((ai.meanMs*1e6).toLong())} p95=${formatMillis((ai.p95Ms*1e6).toLong())} preprocessing=${"%.2f".format(ai.preprocessMeanMs)}ms model=${"%.2f".format(ai.modelMeanMs)}ms post=${"%.2f".format(ai.postprocessMeanMs)}ms tracking=${"%.2f".format(ai.trackingMeanMs)}ms scartiRate=${ai.skippedRate} occupato=${ai.skippedBusy} persone=${latest?.confirmedTrackCount ?: 0} candidate=${latest?.candidateCount ?: 0} duplicateSoppressi=${latest?.suppressedDuplicateCount ?: 0}\n")
+                append("AI ${aiDetector.detectorModel.displayName} requested=${aiDetector.inferenceHz}/s completate=${ai.completed} (~${"%.2f".format(ai.completed/activeSec.coerceAtLeast(.001))}/s) mean=${formatMillis((ai.meanMs*1e6).toLong())} p95=${formatMillis((ai.p95Ms*1e6).toLong())} preprocessing=${"%.2f".format(ai.preprocessMeanMs)}ms model=${"%.2f".format(ai.modelMeanMs)}ms post=${"%.2f".format(ai.postprocessMeanMs)}ms tracking=${"%.2f".format(ai.trackingMeanMs)}ms scartiRate=${ai.skippedRate} occupato=${ai.skippedBusy} persone=${latest?.confirmedTrackCount ?: 0} candidate=${latest?.candidateCount ?: 0} duplicateSoppressi=${latest?.suppressedDuplicateCount ?: 0}\n")
             }
             append("Coda JPEG: capacità=${JpegQueuePolicy.CAPACITY} (riserva accessorie=${JpegQueuePolicy.ACCESSORY_LIMIT}, ${JpegQueuePolicy.CENTRAL_RESERVE} slot centrali) occupazione=${jpegTaskSlots.inFlight()} massimo=${maxJpegDepth.get()} rifiutiCentro=${jpegRejectedCenter.get()} rifiutiAccessori=${jpegRejectedAccessory.get()} centraliFallite=${centerPhotoFailed.get()} accessorieFallite=${accessoryPhotoFailed.get()} attesaMedia=${if(jpegWaitSamples.get()>0) formatMillis(jpegWaitTotalNs.get().toDouble()/jpegWaitSamples.get()) else "n/d"} attesaMassima=${formatMillis(jpegWaitMaxNs.get())} JPEGriusati=${jpegReusedCount.get()} byteFrameProtetti=${protectedFrameBytes.get()}\n")
             val sessionEvents=synchronized(eventLock) { events.filter { it.sessionId==activeSessionId } }
@@ -2079,7 +2522,7 @@ class MainActivity : ComponentActivity() {
     private fun sessionExportJson(snapshot:FrozenSessionSnapshot):org.json.JSONObject {
         val config=snapshot.config
         val motionSessionEvents=snapshot.events
-        val root=org.json.JSONObject().put("schemaVersion",2).put("sessionId",snapshot.sessionId)
+        val root=org.json.JSONObject().put("schemaVersion",3).put("sessionId",snapshot.sessionId)
             .put("sessionStartedUtcMs",snapshot.startedUtcMs).put("exportedUtcMs",System.currentTimeMillis())
             .put("applicationId",packageName).put("versionName",packageManager.getPackageInfo(packageName,0).versionName)
             .put("summary",snapshot.summary).put("events",org.json.JSONArray())
@@ -2089,7 +2532,7 @@ class MainActivity : ComponentActivity() {
             .put("requestedFps",snapshot.requestedFps).put("appliedFps",snapshot.appliedFps).put("observedFps",snapshot.observedFps)
             .put("cameraPosition",snapshot.cameraPosition.name).put("rotationDegrees",snapshot.rotation)
             .put("targetRotation",snapshot.targetRotation).put("sensorOrientation",snapshot.sensorOrientation ?: org.json.JSONObject.NULL)
-            .put("coordinateTransformMode","CAMERAX_OUTPUT_TRANSFORM")
+            .put("coordinateTransformMode","PREVIEW_FILL_CENTER_IMAGEPROXY_CROP_TO_Y_BUFFER")
             .put("crop",org.json.JSONArray(listOf(snapshot.crop.left,snapshot.crop.top,snapshot.crop.right,snapshot.crop.bottom)))
             .put("roi",org.json.JSONArray(listOf(config.zone.left,config.zone.top,config.zone.right,config.zone.bottom)))
             .put("finishLineAB",org.json.JSONObject().put("A",org.json.JSONArray(listOf(line.a.x,line.a.y))).put("B",org.json.JSONArray(listOf(line.b.x,line.b.y))).put("validSide",line.validSide))
@@ -2101,6 +2544,25 @@ class MainActivity : ComponentActivity() {
             .put("lowerReferencePercent",config.lowerReferencePercent).put("lineHysteresis",config.lineHysteresis)
             .put("bufferMemoryMiB",snapshot.bufferMaxBytes/1048576L).put("bufferDurationMs",snapshot.bufferDurationMs)
             .put("bufferColor",snapshot.bufferColor).put("timestampSource",snapshot.timestampSource))
+        root.put("audio",org.json.JSONObject().put("arrivalConfirmationEnabled",arrivalCueRouter.enabled)
+            .put("uncertainArrivalDoubleBeepEnabled",arrivalCueRouter.doubleBeepEnabled).put("volumePercent",arrivalCueRouter.volumePercent)
+            .put("policy","one beep confirmed; double beep review; no cue discarded return or detection"))
+        root.put("trialPreset",org.json.JSONObject().put("active",trialPresetState.getBoolean("active",false))
+            .put("replayDurationSeconds",configuredReplayDurationSeconds).put("replayColorEnabled",recordReplayColorFrames)
+            .put("replayColorFps",if(recordReplayColorFrames) replayColorFps else 0)
+            .put("scheduler",aiDetector.schedulerMode.name).put("tracking",if(aiDetector.trackingConfig.byteTrackTwoStageEnabled) "H" else "STANDARD"))
+        replayRecorder?.takeIf { it.sessionId==snapshot.sessionId }?.let { recorder ->
+            val replayStatus=recorder.status()
+            root.put("replayRecording",org.json.JSONObject().put("sessionId",replayStatus.sessionId).put("complete",replayStatus.complete)
+                .put("durationNs",replayStatus.durationNs).put("targetDurationNs",replayStatus.targetDurationNs)
+                .put("yFramesAvailable",replayStatus.yFramesAvailable).put("yFramesWritten",replayStatus.framesWritten).put("yFramesLost",replayStatus.yFramesLost)
+                .put("colorFramesAvailable",replayStatus.colorFramesAvailable).put("colorFramesEligible",replayStatus.colorFramesEligible)
+                .put("colorSkippedBySchedule",replayStatus.colorSkippedBySchedule).put("colorDeadlinesMissed",replayStatus.colorDeadlinesMissed)
+                .put("colorFramesWritten",replayStatus.colorFramesWritten).put("colorFramesLost",replayStatus.colorFramesLost)
+                .put("colorLostBackpressure",replayStatus.colorLostBackpressure).put("colorCopyErrors",replayStatus.colorCopyErrors)
+                .put("queueBackpressure",replayStatus.queueBackpressure).put("bytesWritten",replayStatus.bytesWritten)
+                .put("error",replayStatus.error ?: org.json.JSONObject.NULL))
+        }
         root.put("geometrySamples",org.json.JSONArray(snapshot.geometrySamples))
         val d=snapshot.diagnostics
         root.put("statistics",org.json.JSONObject().put("receivedFrames",d.received).put("processedFrames",d.processed).put("completedFrames",d.completed)
@@ -2128,20 +2590,29 @@ class MainActivity : ComponentActivity() {
             val people=org.json.JSONArray();frame.people.forEach { person -> people.put(org.json.JSONObject()
                 .put("trackId",person.trackId).put("confidence",person.confidence.toDouble()).put("state",person.state.name)
                 .put("predicted",person.predicted).put("box",org.json.JSONArray(listOf(person.bounds.left,person.bounds.top,person.bounds.right,person.bounds.bottom)))
+                .put("sourceReference",person.sourceReference?.let { org.json.JSONArray(listOf(it.x,it.y)) } ?: org.json.JSONObject.NULL)
+                .put("stableReference",person.stableReference?.let { org.json.JSONArray(listOf(it.x,it.y)) } ?: org.json.JSONObject.NULL)
+                .put("referenceAnomaly",person.referenceAnomaly ?: org.json.JSONObject.NULL)
                 .put("trajectory",org.json.JSONArray(person.trajectory.map { org.json.JSONArray(listOf(it.x,it.y)) }))) }
             val crossings=org.json.JSONArray();frame.crossings.forEach { crossing -> crossings.put(org.json.JSONObject()
-                .put("eventId",crossing.eventId).put("trackId",crossing.trackId).put("direction",crossing.direction.name)
+                .put("eventId",crossing.eventId).put("stableCrossingId","${activeSessionId}:${crossing.eventId}").put("trackId",crossing.trackId).put("direction",crossing.direction.name)
                 .put("timestampNs",crossing.timestampNs).put("firstTimestampNs",crossing.firstTimestampNs).put("secondTimestampNs",crossing.secondTimestampNs)
                 .put("distanceBefore",crossing.distanceBefore).put("distanceAfter",crossing.distanceAfter)
                 .put("point",org.json.JSONArray(listOf(crossing.crossingPoint.x,crossing.crossingPoint.y))).put("confidence",crossing.confidence.toDouble())
+                .put("referenceBefore",org.json.JSONArray(listOf(crossing.referenceBefore.x,crossing.referenceBefore.y)))
+                .put("referenceAfter",org.json.JSONArray(listOf(crossing.referenceAfter.x,crossing.referenceAfter.y)))
+                .put("confirmationTimestampNs",crossing.confirmedTimestampNs).put("temporalUncertaintyNs",crossing.temporalUncertaintyNs)
                 .put("uncertain",crossing.uncertain).put("uncertaintyReason",crossing.uncertaintyReason ?: org.json.JSONObject.NULL)) }
             aiFrames.put(org.json.JSONObject().put("frameId",frame.frameId).put("sourceTimestampNs",frame.timestampNs)
                 .put("rawDetectionCount",frame.rawDetectionCount).put("candidateCount",frame.candidateCount).put("confirmedTrackCount",frame.confirmedTrackCount)
                 .put("lostTrackCount",frame.lostTrackCount).put("suppressedDuplicates",frame.suppressedDuplicateCount)
                 .put("preprocessMs",frame.preprocessMs).put("modelInferenceMs",frame.modelInferenceMs).put("postprocessMs",frame.postprocessMs).put("trackingMs",frame.trackingMs)
+                .put("visualTrackingMs",frame.visualTrackingMs).put("visualTrackCount",frame.visualTrackCount)
+                .put("visualTrackedPoints",frame.visualTrackedPoints).put("visualMeanInlierRatio",frame.visualMeanInlierRatio).put("visualMeanSad",frame.visualMeanSad)
                 .put("detections",detections).put("people",people).put("crossings",crossings))
         } }
-        root.put("ai",org.json.JSONObject().put("modelAsset",AiPersonDetector.MODEL_ASSET).put("backend","TFLite CPU; 2 threads")
+        root.put("ai",org.json.JSONObject().put("modelAsset",if(aiDetector.detectorModel==AiDetectorModel.EFFICIENTDET_LITE0_INT8) AiPersonDetector.EFFICIENTDET_ASSET else AiPersonDetector.MODEL_ASSET)
+            .put("detectorModel",aiDetector.detectorModel.name).put("backend",if(aiDetector.detectorModel==AiDetectorModel.EFFICIENTDET_LITE0_INT8) "MediaPipe Tasks CPU" else "TFLite CPU; 2 threads")
             .put("personOutputClassIndex",AiPersonDetector.PERSON_OUTPUT_CLASS_INDEX).put("personCocoCategoryId",AiPersonDetector.PERSON_COCO_CATEGORY_ID)
             .put("input",org.json.JSONObject().put("shape",org.json.JSONArray(listOf(1,300,300,3))).put("type","UINT8"))
             .put("requestedInferenceHz",aiDetector.inferenceHz).put("submitted",aiCounters.submitted).put("completed",aiCounters.completed)
@@ -2150,19 +2621,42 @@ class MainActivity : ComponentActivity() {
             .put("error",aiCounters.error ?: org.json.JSONObject.NULL)
             .put("trackingConfig",org.json.JSONObject().put("createConfidence",aiConfig.createConfidence).put("maintainConfidence",aiConfig.maintainConfidence)
                 .put("candidateConfidence",aiConfig.candidateConfidence).put("minArea",aiConfig.minArea).put("minHeight",aiConfig.minHeight)
+                .put("referenceDimensionJumpRatio",aiConfig.referenceDimensionJumpRatio).put("referenceJumpFloor",aiConfig.referenceJumpFloor)
                 .put("maxAspectRatio",aiConfig.maxAspectRatio).put("retentionMs",aiConfig.maxTrackAgeNs/1_000_000).put("hysteresis",aiConfig.hysteresis)
-                .put("maxCrossingIntervalMs",aiConfig.maxCrossingIntervalNs/1_000_000).put("referenceMode",aiConfig.referenceMode.name))
+                .put("maxCrossingIntervalMs",aiConfig.maxCrossingIntervalNs/1_000_000).put("referenceMode",aiConfig.referenceMode.name)
+                .put("referenceDimensionJumpRatioTight",aiConfig.referenceDimensionJumpRatioTight).put("globalAssignmentEnabled",aiConfig.globalAssignmentEnabled)
+                .put("replayTentativeHistory",aiConfig.replayTentativeHistory).put("visualTrackingEnabled",aiConfig.visualTrackingEnabled)
+                .put("referenceExtremeJumpFloor",aiConfig.referenceExtremeJumpFloor).put("tightReferenceOutlierGuardEnabled",aiConfig.tightReferenceOutlierGuardEnabled)
+                .put("byteTrackTwoStageEnabled",aiConfig.byteTrackTwoStageEnabled).put("lostTrackReassociationEnabled",aiConfig.lostTrackReassociationEnabled)
+                .put("edgeAdaptiveConfirmationEnabled",aiConfig.edgeAdaptiveConfirmationEnabled).put("identityContinuityGuardEnabled",aiConfig.identityContinuityGuardEnabled)
+                .put("maxReassociationAgeNs",aiConfig.maxReassociationAgeNs).put("edgeAdaptiveStartY",aiConfig.edgeAdaptiveStartY)
+                .put("edgeAdaptiveMinimumHits",aiConfig.edgeAdaptiveMinimumHits).put("edgeAdaptiveMinimumSpanNs",aiConfig.edgeAdaptiveMinimumSpanNs))
             .put("soundEnabled",arrivalCueRouter.enabled).put("doubleBeepEnabled",arrivalCueRouter.doubleBeepEnabled).put("soundVolumePercent",arrivalCueRouter.volumePercent)
             .put("frames",aiFrames))
+        val aiSessionEvents=motionSessionEvents.filter { it.source.classificationReason=="ai_person_track_crossing" }
+        root.put("aiStatistics",org.json.JSONObject().put("engine",aiDetector.detectorModel.name)
+            .put("inferenceCompleted",aiCounters.completed).put("crossingsConfirmed",aiSessionEvents.size)
+            .put("eventsForReview",aiSessionEvents.count { it.source.classification==MotionClassification.UNCERTAIN })
+            .put("confirmedEvents",aiSessionEvents.count { it.source.classification!=MotionClassification.UNCERTAIN })
+            .put("recentReferenceOutliersHeld",synchronized(aiHistoryLock) { aiFrameHistory.sumOf { f -> f.diagnostics.count { it.disposition==AiDetectionDisposition.REFERENCE_OUTLIER_HELD } } }))
+        fun timedTrackBoxJson(value:TimedTrackBox?):org.json.JSONObject = if(value==null) {
+            org.json.JSONObject().put("origin",TrackBoxOrigin.UNAVAILABLE.name).put("box",org.json.JSONObject.NULL)
+        } else org.json.JSONObject().put("origin",value.origin.name)
+            .put("box",value.box?.let { org.json.JSONArray(listOf(it.left,it.top,it.right,it.bottom)) } ?: org.json.JSONObject.NULL)
+            .put("timestampNs",value.timestampNs).put("frameIds",org.json.JSONArray(value.frameIds))
+            .put("sourceTimestampsNs",org.json.JSONArray(value.sourceTimestampsNs))
         val array=root.getJSONArray("events")
         motionSessionEvents.forEach { e ->
             val photos=org.json.JSONArray();e.photos.forEach { p -> photos.put(org.json.JSONObject().put("offsetMs",p.offsetMs).put("frameId",p.frameId).put("frameTimestampNs",p.frameTimestampNs).put("requestedTimestampNs",p.requestedTimestampNs).put("effectiveOffsetMs",p.effectiveOffsetMs).put("errorMs",p.errorMs).put("jpegNs",p.jpegNs).put("file",p.file.name).put("jpegCompletedElapsedNs",p.jpegCompletedElapsedNs).put("diagnostic",p.diagnostic?.let(::diagnosticToJson) ?: org.json.JSONObject.NULL)) }
             val requests=org.json.JSONArray();e.requests.forEach { p -> requests.put(org.json.JSONObject().put("offsetMs",p.offsetMs).put("requestedTimestampNs",p.requestedTimestampNs).put("selectedTimestampNs",p.selectedTimestampNs ?: org.json.JSONObject.NULL).put("frameId",p.frameId ?: org.json.JSONObject.NULL).put("status",p.status.name).put("reason",p.reason?.name ?: org.json.JSONObject.NULL)) }
-            array.put(org.json.JSONObject().put("sequence",e.sequence).put("classification",e.source.classification.name).put("classificationReason",e.source.classificationReason)
+            array.put(org.json.JSONObject().put("sequence",e.sequence).put("stableEventId","${e.sessionId}:${e.sequence}").put("crossingId",e.crossingId ?: org.json.JSONObject.NULL).put("classification",e.source.classification.name).put("classificationReason",e.source.classificationReason)
                 .put("uncertaintyReason",e.source.uncertaintyReason ?: org.json.JSONObject.NULL).put("timestampNs",e.source.eventTimestampNs)
                 .put("firstFrameTimestampNs",e.source.firstFrameTimestampNs).put("secondFrameTimestampNs",e.source.secondFrameTimestampNs).put("trackIds",org.json.JSONArray(e.source.trackIds))
                 .put("directionImage",e.source.direction.name).put("crossing",org.json.JSONArray(listOf(e.source.crossingX,e.source.crossingY)))
                 .put("trackBox",e.source.trackBox?.let { org.json.JSONArray(listOf(it.left,it.top,it.right,it.bottom)) } ?: org.json.JSONObject.NULL)
+                .put("trackBoxConvention",if(e.source.classificationReason=="ai_person_track_crossing") "legacy-compatible alias for trackBoxAtConfirmation" else "legacy field; origin not recorded")
+                .put("trackBoxAtCrossing",timedTrackBoxJson(e.source.crossingTrackBox))
+                .put("trackBoxAtConfirmation",timedTrackBoxJson(e.source.confirmationTrackBox))
                 .put("previousSide",e.source.previousSide).put("nextSide",e.source.nextSide).put("distanceBefore",e.source.distanceBefore).put("distanceAfter",e.source.distanceAfter)
                 .put("reassociated",e.source.reassociated).put("photos",photos).put("photoRequests",requests))
         }
@@ -2211,10 +2705,273 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
+    private fun exportReplayZip() {
+        val recorder=replayRecorder
+        if(recorder==null) { Toast.makeText(this,"Questa sessione non ha una registrazione replay",Toast.LENGTH_LONG).show();return }
+        if(recorder.recording) { Toast.makeText(this,"Arresta prima la sessione o la registrazione replay",Toast.LENGTH_LONG).show();return }
+        val frozen=finalSessionSnapshot ?: freezeSessionSnapshot().also { finalSessionSnapshot=it.copy(summary=panel.text?.toString().orEmpty()) }
+        if(frozen.sessionId!=recorder.sessionId) { Toast.makeText(this,"Replay e sessione non coincidono",Toast.LENGTH_LONG).show();return }
+        val progress=exportProgress("Esportazione replay")
+        eventIoExecutor.execute {
+            val result=runCatching {
+                check(recorder.awaitFinished(30_000)) { "Chiusura archivio replay non completata" }
+                check(File(recorder.directory,"manifest.json").isFile) { "Manifest replay mancante" }
+                val stamp=java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.US).format(java.util.Date(frozen.startedUtcMs))
+                val name="GranVolpePlus_${stamp}_2.7-16B_REPLAY.zip"
+                createPublicDownload(name,"application/zip") { output ->
+                    ZipOutputStream(output).use { zip ->
+                        zip.setLevel(java.util.zip.Deflater.NO_COMPRESSION)
+                        fun putBytes(entry:String,bytes:ByteArray) { zip.putNextEntry(ZipEntry(entry));zip.write(bytes);zip.closeEntry() }
+                        putBytes("session.json",sessionExportJson(frozen).toString(2).toByteArray(Charsets.UTF_8))
+                        recorder.directory.walkTopDown().filter { it.isFile }.forEach { file ->
+                            val path="replay/${file.relativeTo(recorder.directory).invariantSeparatorsPath}"
+                            zip.putNextEntry(ZipEntry(path));file.inputStream().use { it.copyTo(zip,64*1024) };zip.closeEntry()
+                        }
+                        frozen.events.flatMap { it.photos }.distinctBy { it.file.absolutePath }.filter { it.file.isFile }.forEach { photo ->
+                            zip.putNextEntry(ZipEntry("photos/${photo.file.name}"));photo.file.inputStream().use { it.copyTo(zip,64*1024) };zip.closeEntry()
+                        }
+                    }
+                }
+            }
+            runOnUiThread {
+                progress.dismiss()
+                result.onSuccess { uri -> lastExportUri=uri;lastExportMime="application/zip";Toast.makeText(this,"Replay in Download/GranVolpePlus",Toast.LENGTH_LONG).show() }
+                    .onFailure { Toast.makeText(this,"Export replay non riuscito: ${it.message}",Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
+
+    private fun exportCompleteTrialZip() {
+        val recorder=replayRecorder
+        if(active) { Toast.makeText(this,"Premi ARRESTA prima di esportare il collaudo",Toast.LENGTH_LONG).show();return }
+        if(recorder==null || recorder.sessionId!=activeSessionId) {
+            Toast.makeText(this,"Nessun replay Y + colore della sessione corrente. Avvia una sessione COLLAUDO AI.",Toast.LENGTH_LONG).show();return
+        }
+        val frozen=finalSessionSnapshot ?: freezeSessionSnapshot().also { finalSessionSnapshot=it.copy(summary=panel.text?.toString().orEmpty()) }
+        if(frozen.sessionId!=recorder.sessionId) { Toast.makeText(this,"Sessione e replay non coincidono",Toast.LENGTH_LONG).show();return }
+        val includeColor=runCatching { org.json.JSONObject(File(recorder.directory,"configuration.json").readText()).optBoolean("includeColorFrames",false) }.getOrDefault(false)
+        val progress=trialExportProgress()
+        eventIoExecutor.execute {
+            var created:Uri?=null
+            val result=runCatching {
+                progressMessage(progress,"Completo la scrittura del replay e controllo il manifest")
+                check(recorder.awaitFinished(60_000)) { "Il writer replay non ha terminato entro 60 s" }
+                verifyReplayDirectory(recorder.directory,recorder.sessionId,includeColor)
+                val sessionBytes=sessionExportJson(frozen).toString(2).toByteArray(Charsets.UTF_8)
+                val replayFiles=recorder.directory.walkTopDown().filter { it.isFile && it.name!="manifest.incomplete.json" }.sortedBy { it.relativeTo(recorder.directory).invariantSeparatorsPath }.toList()
+                val photos=frozen.events.flatMap { it.photos }.distinctBy { it.file.absolutePath }.filter { it.file.isFile }
+                val totalBytes=(sessionBytes.size.toLong()+replayFiles.sumOf { it.length() }+photos.sumOf { it.file.length() }).coerceAtLeast(1L)
+                val stamp=java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.US).format(java.util.Date(frozen.startedUtcMs))
+                val outputName="GranVolpePlus_${stamp}_2.7-spike_COLLAUDO.zip"
+                created=createPublicDownload(outputName,"application/zip") { output ->
+                    ZipOutputStream(BufferedOutputStream(output,64*1024)).use { zip ->
+                        zip.setLevel(java.util.zip.Deflater.NO_COMPRESSION)
+                        val manifestEntries=org.json.JSONArray()
+                        var copied=0L
+                        fun putBytes(name:String,bytes:ByteArray) {
+                            zip.putNextEntry(ZipEntry(name));zip.write(bytes);zip.closeEntry()
+                            val digest=java.security.MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+                            manifestEntries.put(org.json.JSONObject().put("name",name).put("bytes",bytes.size).put("sha256",digest))
+                            copied+=bytes.size
+                        }
+                        fun putFile(name:String,file:File) {
+                            zip.putNextEntry(ZipEntry(name))
+                            val digest=java.security.MessageDigest.getInstance("SHA-256")
+                            file.inputStream().buffered(64*1024).use { input ->
+                                val buffer=ByteArray(64*1024)
+                                while(true) {
+                                    val count=input.read(buffer);if(count<0)break
+                                    zip.write(buffer,0,count);digest.update(buffer,0,count);copied+=count
+                                    if(copied%(4L*1024*1024)<64*1024) progressFraction(progress,"Scrivo ${File(name).name}",copied.toDouble()/totalBytes)
+                                }
+                            }
+                            zip.closeEntry()
+                            manifestEntries.put(org.json.JSONObject().put("name",name).put("bytes",file.length())
+                                .put("sha256",digest.digest().joinToString("") { "%02x".format(it) }))
+                        }
+                        putBytes("session.json",sessionBytes)
+                        replayFiles.forEach { file -> putFile("replay/${file.relativeTo(recorder.directory).invariantSeparatorsPath}",file) }
+                        photos.forEach { photo -> putFile("photos/${photo.file.name}",photo.file) }
+                        val exportManifest=org.json.JSONObject().put("schemaVersion",1).put("sessionId",frozen.sessionId)
+                            .put("complete",true).put("entries",manifestEntries)
+                        putBytes("export-manifest.json",exportManifest.toString(2).toByteArray(Charsets.UTF_8))
+                    }
+                }
+                progressMessage(progress,"Verifico CRC ZIP, manifest, sessionId e file richiesti")
+                verifyCompleteArchive(created!!,recorder.sessionId,includeColor)
+                created!!
+            }
+            runOnUiThread {
+                progress.dialog.dismiss()
+                result.onSuccess { uri ->
+                    lastExportUri=uri;lastExportMime="application/zip";lastExportSizeBytes=queryExportSize(uri)
+                    val displayName=queryExportDisplayName(uri)
+                    val location="Download/GranVolpePlus/$displayName"
+                    AlertDialog.Builder(this).setTitle("ESPORTAZIONE VERIFICATA")
+                        .setMessage("File: $displayName\nDimensione: ${"%.1f".format(lastExportSizeBytes/1048576.0)} MiB\nPosizione: $location\nManifest e CRC ZIP verificati.")
+                        .setNegativeButton("Chiudi",null).setPositiveButton("CONDIVIDI") { _,_ -> shareLastExport() }.show()
+                }.onFailure { error ->
+                    created?.let { runCatching { contentResolver.delete(it,null,null) } }
+                    AlertDialog.Builder(this).setTitle("ESPORTAZIONE NON COMPLETATA")
+                        .setMessage(error.message ?: error.javaClass.simpleName).setPositiveButton("OK",null).show()
+                }
+            }
+        }
+    }
+
+    private fun verifyReplayDirectory(directory:File,sessionId:String,includeColor:Boolean) {
+        val manifestFile=File(directory,"manifest.json")
+        check(manifestFile.isFile) { "Manifest replay mancante" }
+        val manifest=org.json.JSONObject(manifestFile.readText(Charsets.UTF_8))
+        check(manifest.optBoolean("complete",false)) { "Replay incompleto: ${manifest.optString("error","writer error")}" }
+        check(manifest.optString("sessionId")==sessionId) { "SessionId del replay non corrisponde" }
+        val listed=manifest.optJSONArray("files") ?: error("Lista file replay mancante")
+        val names=HashSet<String>()
+        for(index in 0 until listed.length()) {
+            val item=listed.getJSONObject(index);val name=item.getString("name");names+=name
+            val file=File(directory,name)
+            check(file.isFile && file.length()==item.getLong("bytes")) { "Replay mancante o dimensione errata: $name" }
+            check(sha256File(file).equals(item.getString("sha256"),true)) { "SHA-256 replay errato: $name" }
+        }
+        val required=setOf("configuration.json","frame_index.bin","frames_y.bin","detections.jsonl","tracking.jsonl","crossings.jsonl")+
+            if(includeColor)setOf("frames_color_i420.bin","color_index.jsonl") else emptySet()
+        check(names.containsAll(required)) { "Replay incompleto: ${required-names}" }
+    }
+
+    private fun verifyCompleteArchive(uri:Uri,sessionId:String,includeColor:Boolean) {
+        val seen=HashSet<String>();val observed=HashMap<String,Pair<Long,String>>()
+        var sessionJson:org.json.JSONObject?=null;var archiveManifest:org.json.JSONObject?=null
+        val input=contentResolver.openInputStream(uri) ?: error("Impossibile rileggere lo ZIP esportato")
+        java.util.zip.ZipInputStream(BufferedInputStream(input,64*1024)).use { zip ->
+            while(true) {
+                val entry=zip.nextEntry ?: break
+                if(!entry.isDirectory) {
+                    check(seen.add(entry.name)) { "Entry ZIP duplicata: ${entry.name}" }
+                    val capture=entry.name=="session.json" || entry.name=="export-manifest.json"
+                    val memory=if(capture)ByteArrayOutputStream() else null
+                    val digest=java.security.MessageDigest.getInstance("SHA-256");var size=0L
+                    val buffer=ByteArray(64*1024)
+                    while(true) {
+                        val count=zip.read(buffer);if(count<0)break
+                        digest.update(buffer,0,count);size+=count;memory?.write(buffer,0,count)
+                    }
+                    observed[entry.name]=size to digest.digest().joinToString("") { "%02x".format(it) }
+                    if(entry.name=="session.json")sessionJson=org.json.JSONObject(requireNotNull(memory).toString(Charsets.UTF_8))
+                    if(entry.name=="export-manifest.json")archiveManifest=org.json.JSONObject(requireNotNull(memory).toString(Charsets.UTF_8))
+                }
+                zip.closeEntry()
+            }
+        }
+        val missing=CompleteSessionArchivePolicy.missingEntries(seen,includeColor)
+        check(missing.isEmpty()) { "ZIP senza file richiesti: $missing" }
+        check(sessionJson?.optString("sessionId")==sessionId) { "SessionId session.json errato" }
+        val manifest=archiveManifest ?: error("Manifest principale ZIP mancante")
+        check(manifest.optBoolean("complete",false) && manifest.optString("sessionId")==sessionId) { "Manifest principale ZIP non valido" }
+        val entries=manifest.optJSONArray("entries") ?: error("Elenco entry ZIP mancante")
+        val recorded=HashSet<String>()
+        for(index in 0 until entries.length()) {
+            val item=entries.getJSONObject(index);val name=item.getString("name")
+            check(recorded.add(name)) { "Entry duplicata nel manifest ZIP: $name" }
+            val actual=observed[name] ?: error("Entry indicata ma assente: $name")
+            check(actual.first==item.getLong("bytes")) { "Dimensione ZIP errata: $name" }
+            check(actual.second.equals(item.getString("sha256"),true)) { "SHA-256 ZIP errato: $name" }
+        }
+        check(recorded==seen-setOf("export-manifest.json")) { "Manifest principale non corrisponde alle entry ZIP" }
+    }
+
+    private fun sha256File(file:File):String {
+        val digest=java.security.MessageDigest.getInstance("SHA-256")
+        file.inputStream().buffered(64*1024).use { input -> val buffer=ByteArray(64*1024);while(true){val count=input.read(buffer);if(count<0)break;digest.update(buffer,0,count)} }
+        return digest.digest().joinToString("") { "%02x".format(it) }
+    }
+    private fun queryExportSize(uri:Uri):Long = runCatching {
+        contentResolver.query(uri,arrayOf(MediaStore.MediaColumns.SIZE),null,null,null)?.use { cursor -> if(cursor.moveToFirst())cursor.getLong(0) else 0L } ?: 0L
+    }.getOrDefault(0L)
+    private fun queryExportDisplayName(uri:Uri):String = runCatching {
+        contentResolver.query(uri,arrayOf(MediaStore.MediaColumns.DISPLAY_NAME),null,null,null)?.use { cursor -> if(cursor.moveToFirst())cursor.getString(0) else "archivio collaudo.zip" } ?: "archivio collaudo.zip"
+    }.getOrDefault("archivio collaudo.zip")
+    private fun trialExportProgress():TrialExportProgress {
+        val message=TextView(this).apply { text="Preparazione sessione e manifest";setPadding(dp(20),dp(12),dp(20),dp(8));textSize=14f }
+        val bar=ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal).apply { max=1000;isIndeterminate=false;progress=0;setPadding(dp(20),dp(8),dp(20),dp(20)) }
+        val body=LinearLayout(this).apply { orientation=LinearLayout.VERTICAL;addView(message);addView(bar) }
+        val dialog=AlertDialog.Builder(this).setTitle("ESPORTA COLLAUDO COMPLETO").setView(body).setCancelable(false).create().also { it.show() }
+        return TrialExportProgress(dialog,message,bar)
+    }
+    private fun progressMessage(ui:TrialExportProgress,message:String) { runOnUiThread { ui.message.text=message } }
+    private fun progressFraction(ui:TrialExportProgress,message:String,fraction:Double) { runOnUiThread { ui.message.text=message;ui.bar.progress=(fraction.coerceIn(0.0,1.0)*950).toInt() } }
+
+    private fun runComparativeReplay() {
+        val recorder=replayRecorder
+        if(recorder==null || recorder.recording || !File(recorder.directory,"frames_color_i420.bin").isFile) {
+            Toast.makeText(this,"Serve una registrazione replay colore conclusa",Toast.LENGTH_LONG).show();return
+        }
+        val progress=exportProgress("Replay locale SSD / EfficientDet")
+        eventIoExecutor.execute {
+            val result=runCatching { check(recorder.awaitFinished(30_000)) { "Chiusura replay in corso" };ReplayComparativeRunner(this).run(recorder.directory) }
+            runOnUiThread {
+                progress.dismiss()
+                result.onSuccess { Toast.makeText(this,"Confronto completato: ${it.frames} frame · ${it.elapsedMs/1000}s · ${it.directory.name}",Toast.LENGTH_LONG).show() }
+                    .onFailure { Toast.makeText(this,"Replay non completato: ${it.message}",Toast.LENGTH_LONG).show() }
+            }
+        }
+    }
     private fun exportName(extension:String):String {
         val stamp=java.text.SimpleDateFormat("yyyyMMdd_HHmmss",java.util.Locale.US).format(java.util.Date())
         val info=packageManager.getPackageInfo(packageName,0)
         return "GranVolpePlus_${stamp}_${info.versionName}.$extension"
+    }
+    private fun outputTransformViewPortSize(output:OutputTransform):android.util.Size? = runCatching {
+        output.javaClass.declaredFields.firstOrNull { it.type==android.util.Size::class.java }?.let { field ->
+            field.isAccessible=true
+            field.get(output) as? android.util.Size
+        }
+    }.getOrNull()
+    private fun captureDiagnosticYFrame(
+        source:java.nio.ByteBuffer,rowStride:Int,pixelStride:Int,width:Int,height:Int,proxyCrop:Rect,imageCrop:Rect,rotationDegrees:Int,
+        previewOutput:OutputTransform,imageOutput:OutputTransform,frameId:Long,sensorTimestampNs:Long,affine:AffineCoordinateTransform
+    ) {
+        val buffer=source.duplicate();val base=buffer.position();val y=ByteArray(width*height)
+        for(row in 0 until height) for(column in 0 until width) {
+            y[row*width+column]=buffer.get(base+row*rowStride+column*pixelStride)
+        }
+        val previewMatrix=FloatArray(9).also(previewOutput.matrix::getValues)
+        val imageMatrix=FloatArray(9).also(imageOutput.matrix::getValues)
+        val metadata=org.json.JSONObject()
+            .put("versionName",packageManager.getPackageInfo(packageName,0).versionName)
+            .put("frameId",frameId).put("sensorTimestampNs",sensorTimestampNs)
+            .put("width",width).put("height",height).put("rowStride",rowStride).put("pixelStride",pixelStride)
+            .put("imageProxyCropRect",org.json.JSONArray(listOf(proxyCrop.left,proxyCrop.top,proxyCrop.right,proxyCrop.bottom)))
+            .put("androidImageCropRect",org.json.JSONArray(listOf(imageCrop.left,imageCrop.top,imageCrop.right,imageCrop.bottom)))
+            .put("rotationDegrees",rotationDegrees).put("previewViewSize",org.json.JSONArray(listOf(preview.width,preview.height)))
+            .put("sharedViewPort",viewPortDescription)
+            .put("previewOutputViewPortSize",outputTransformViewPortSize(previewOutput)?.let { org.json.JSONArray(listOf(it.width,it.height)) } ?: org.json.JSONObject.NULL)
+            .put("imageOutputViewPortSize",outputTransformViewPortSize(imageOutput)?.let { org.json.JSONArray(listOf(it.width,it.height)) } ?: org.json.JSONObject.NULL)
+            .put("imageFactoryUsesCropRect",imageProxyTransformFactory.isUsingCropRect())
+            .put("imageFactoryUsesRotationDegrees",imageProxyTransformFactory.isUsingRotationDegrees())
+            .put("previewMatrix",org.json.JSONArray(previewMatrix.toList()))
+            .put("imageMatrix",org.json.JSONArray(imageMatrix.toList()))
+            .put("normalizedPreviewToImage",org.json.JSONArray(listOf(affine.scaleX,affine.skewX,affine.translateX,affine.skewY,affine.scaleY,affine.translateY)))
+        eventIoExecutor.execute {
+            val result=runCatching {
+                val bitmap=Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
+                val pixels=IntArray(width*height) { index -> val luma=y[index].toInt() and 255;android.graphics.Color.rgb(luma,luma,luma) }
+                bitmap.setPixels(pixels,0,width,0,0,width,height)
+                val imageUri=createPublicDownload(exportName("Y_frame.png"),"image/png") { output ->
+                    check(bitmap.compress(Bitmap.CompressFormat.PNG,100,output)) { "PNG Y non codificato" }
+                }
+                val metadataUri=createPublicDownload(exportName("Y_frame.json"),"application/json") { it.write(metadata.toString(2).toByteArray(Charsets.UTF_8)) }
+                imageUri to metadataUri
+            }
+            runOnUiThread {
+                result.onSuccess { (imageUri,metadataUri) ->
+                    Toast.makeText(this,"Frame Y e metadati in Download/GranVolpePlus",Toast.LENGTH_LONG).show()
+                    android.util.Log.i("GranVolpeGeometryAudit","Y capture image=$imageUri metadata=$metadataUri frame=$frameId")
+                }.onFailure { error ->
+                    Toast.makeText(this,"Export frame Y fallito: ${error.message}",Toast.LENGTH_LONG).show()
+                    android.util.Log.e("GranVolpeGeometryAudit","Y capture failed",error)
+                }
+            }
+        }
     }
     private fun createPublicDownload(name:String,mime:String,write:(java.io.OutputStream)->Unit):Uri {
         check(android.os.Build.VERSION.SDK_INT>=29) { "Export pubblico Download richiede Android 10 o successivo" }

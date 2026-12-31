@@ -203,6 +203,29 @@ data class MotionRegion(val temporaryId: Long, val left: Float, val top: Float, 
     val previousReferenceX:Float=referenceX,val previousReferenceY:Float=referenceY,val velocityX:Float=0f,val velocityY:Float=0f,
     val stableSide:Int=0,val trajectory:List<NormalizedPoint> = emptyList())
 data class MotionMask(val changedCells:List<NormalizedZone>,val rejectedRegions:List<NormalizedZone>) { companion object { val EMPTY=MotionMask(emptyList(),emptyList()) } }
+enum class TrackBoxOrigin { AI_OBSERVED, VISUAL_OBSERVED, INTERPOLATED, PREDICTED, UNAVAILABLE }
+data class TimedTrackBox(
+    val box:NormalizedZone?, val origin:TrackBoxOrigin, val timestampNs:Long,
+    val frameIds:List<Long> = emptyList(), val sourceTimestampsNs:List<Long> = emptyList()
+)
+data class TrackBoxSample(val trackId:Long,val frameId:Long,val timestampNs:Long,val box:NormalizedZone,val predicted:Boolean=false)
+object TrackBoxSynchronizer {
+    fun at(trackId:Long,timestampNs:Long,samples:List<TrackBoxSample>):TimedTrackBox? {
+        val observed=samples.asSequence().filter { it.trackId==trackId && !it.predicted }.sortedBy { it.timestampNs }.toList()
+        observed.firstOrNull { it.timestampNs==timestampNs }?.let {
+            return TimedTrackBox(it.box,TrackBoxOrigin.AI_OBSERVED,timestampNs,listOf(it.frameId),listOf(it.timestampNs))
+        }
+        val before=observed.lastOrNull { it.timestampNs<timestampNs } ?: return null
+        val after=observed.firstOrNull { it.timestampNs>timestampNs } ?: return null
+        val duration=after.timestampNs-before.timestampNs
+        if(duration<=0L) return null
+        val t=((timestampNs-before.timestampNs).toDouble()/duration).toFloat().coerceIn(0f,1f)
+        fun mix(a:Float,b:Float)=a+(b-a)*t
+        return TimedTrackBox(NormalizedZone(mix(before.box.left,after.box.left),mix(before.box.top,after.box.top),
+            mix(before.box.right,after.box.right),mix(before.box.bottom,after.box.bottom)),TrackBoxOrigin.INTERPOLATED,timestampNs,
+            listOf(before.frameId,after.frameId),listOf(before.timestampNs,after.timestampNs))
+    }
+}
 data class MotionEvent(
     val id: Long, val eventTimestampNs: Long, val firstFrameTimestampNs: Long, val secondFrameTimestampNs: Long,
     val direction: MotionDirection, val intensity: Double, val regions: Int, val ambiguous: Boolean,
@@ -211,7 +234,8 @@ data class MotionEvent(
     val trackIds: List<Long> = emptyList(), val trackState: TrackState = TrackState.CROSSED,
     val reassociated: Boolean = false, val crossedValidWay:Boolean=true, val referenceKind:ReferencePointKind=ReferencePointKind.LOWER_BODY_ESTIMATE,
     val previousSide:Int=0,val nextSide:Int=0,val distanceBefore:Float=0f,val distanceAfter:Float=0f,
-    val trackBox:NormalizedZone?=null,val uncertaintyReason:String?=null
+    val trackBox:NormalizedZone?=null,val uncertaintyReason:String?=null,
+    val crossingTrackBox:TimedTrackBox?=null,val confirmationTrackBox:TimedTrackBox?=null
 )
 data class MotionFrameResult(val readiness: MotionReadiness, val regions: List<MotionRegion>, val events: List<MotionEvent>, val intensity: Double, val globalLightingChange: Boolean, val analysisNs: Long, val droppedRegions:Int=0,val mask:MotionMask=MotionMask.EMPTY)
 

@@ -63,3 +63,14 @@ app.*.map.json
 /utput === CONTROLLO DIFF ===
 
 **/.user-home/
+# Cache temporanee missioni Codex
+.android-task-*/
+.gradle-task-*/
+
+# Artefatti locali
+/dist/
+/tool/native_camera_spike/dist/
+
+# Archivi di collaudo
+/GranVolpePlus_*.zip
+/collaudo-*.zip
