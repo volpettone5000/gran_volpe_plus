@@ -1,5 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <application>
+    <application
+        android:icon="@mipmap/ic_launcher_diag"
+        android:label="@string/app_name"
+        android:roundIcon="@mipmap/ic_launcher_diag">
         <activity
             android:name=".AiDebugActivity"
             android:exported="true"
@@ -8,6 +11,6 @@
             android:name=".ArchiveReplayDiagnosticActivity"
             android:exported="true"
             android:theme="@android:style/Theme.Material.Light.NoActionBar"
-            android:label="Replay diagnostico 2.7" />
+            android:label="Camera Lab DIAG · Replay" />
     </application>
 </manifest>

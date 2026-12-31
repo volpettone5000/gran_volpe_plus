@@ -36,8 +36,17 @@ class ArchiveReplayDiagnosticActivity : Activity() {
             setPadding(24, 28, 24, 24)
         }
         body.addView(TextView(this).apply {
-            text = "Replay umano 2.7 · diagnosi locale"
+            text = "DIAGNOSTICA · Replay umano 2.7"
             textSize = 22f
+        }, LinearLayout.LayoutParams(-1, -2))
+        body.addView(TextView(this).apply {
+            text = "VERSIONE DIAGNOSTICA — NON USARE IN GARA"
+            textSize = 14f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(android.graphics.Color.WHITE)
+            setBackgroundColor(0xffb71c1c.toInt())
+            setPadding(12, 12, 12, 12)
         }, LinearLayout.LayoutParams(-1, -2))
         body.addView(TextView(this).apply {
             text = "Importa l'archivio completo verificato, poi esegui SSD ed EfficientDet sugli stessi frame. Questo pacchetto diagnostico usa package separato e non modifica Camera Lab release."
