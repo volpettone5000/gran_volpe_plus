@@ -31,7 +31,7 @@ class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -
         // The TFLite class tensor uses a zero-based contiguous model index. COCO's
         // external category_id remains one-based; these values are not interchangeable.
         const val PERSON_OUTPUT_CLASS_INDEX = 0
-        const val PERSON_COCO_CATEGORY_ID = 1
+        const val PERSON_COCO_CATEGORY_ID = PersonDetectionConstants.PERSON_COCO_CATEGORY_ID
     }
     private var interpreter: Interpreter? = null
     private var efficientDetector:ObjectDetector?=null
@@ -453,10 +453,6 @@ class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -
 }
 
 /** [classId] is the external COCO category ID; tensor indices stay internal to the decoder. */
-data class AiPersonDetection(val bounds: NormalizedZone, val confidence: Float, val classId: Int, val trackId: Long = 0,
-                             val predicted: Boolean = false,val state:AiTrackState=AiTrackState.TENTATIVE,
-                             val trajectory:List<NormalizedPoint> = emptyList(),val velocityX:Float=0f,val velocityY:Float=0f,
-                             val sourceReference:NormalizedPoint?=null,val stableReference:NormalizedPoint?=null,val referenceAnomaly:String?=null)
 data class AiFrameResult(val frameId: Long, val timestampNs: Long, val sourceWidth: Int, val sourceHeight: Int,
                          val transform: AffineCoordinateTransform, val inferenceMs: Double, val people: List<AiPersonDetection>,
                          val crossings:List<AiCrossing> = emptyList(),val diagnostics:List<AiDetectionDiagnostic> = emptyList(),

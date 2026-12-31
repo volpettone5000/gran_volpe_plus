@@ -150,14 +150,14 @@ class AiPersonTrackingCore(initialConfig: AiTrackingConfig = AiTrackingConfig())
             val h = b.bottom-b.top
             val aspect = (b.right-b.left) / h.coerceAtLeast(.0001f)
             val reason = when {
-                det.classId != AiPersonDetector.PERSON_COCO_CATEGORY_ID -> "class_id_not_person"
+                det.classId != PersonDetectionConstants.PERSON_COCO_CATEGORY_ID -> "class_id_not_person"
                 det.confidence < c.candidateConfidence -> "confidence_below_candidate_floor"
                 area !in c.minArea..c.maxArea -> "area_out_of_range"
                 h < c.minHeight -> "height_below_minimum"
                 aspect > c.maxAspectRatio -> "aspect_ratio_too_wide"
                 else -> null
             }
-            if (reason != null) diag += AiDetectionDiagnostic(det, if(det.classId != AiPersonDetector.PERSON_COCO_CATEGORY_ID) AiDetectionDisposition.REJECTED_CLASS else if(det.confidence<c.candidateConfidence) AiDetectionDisposition.REJECTED_CONFIDENCE else AiDetectionDisposition.REJECTED_GEOMETRY, reason)
+            if (reason != null) diag += AiDetectionDiagnostic(det, if(det.classId != PersonDetectionConstants.PERSON_COCO_CATEGORY_ID) AiDetectionDisposition.REJECTED_CLASS else if(det.confidence<c.candidateConfidence) AiDetectionDisposition.REJECTED_CONFIDENCE else AiDetectionDisposition.REJECTED_GEOMETRY, reason)
             else { valid += index to det; diag += AiDetectionDiagnostic(det, AiDetectionDisposition.CANDIDATE, if(det.confidence<c.createConfidence) "candidate_below_create_threshold" else "confidence_at_or_above_create_threshold") }
         }
 
@@ -274,7 +274,7 @@ class AiPersonTrackingCore(initialConfig: AiTrackingConfig = AiTrackingConfig())
         }
         val predicted=tracks.values.filter { it.state==AiTrackState.TEMPORARILY_LOST && timestampNs-it.timestampNs in 1..c.maxTrackAgeNs }.map { tr ->
             val dt=(timestampNs-tr.timestampNs)/1e9f
-            AiPersonDetection(translate(tr.box,tr.vx*dt,tr.vy*dt),tr.confidence,AiPersonDetector.PERSON_COCO_CATEGORY_ID,tr.id,true,tr.state,tr.trajectory.toList(),tr.vx,tr.vy)
+            AiPersonDetection(translate(tr.box,tr.vx*dt,tr.vy*dt),tr.confidence,PersonDetectionConstants.PERSON_COCO_CATEGORY_ID,tr.id,true,tr.state,tr.trajectory.toList(),tr.vx,tr.vy)
         }
         val orderedCrossings=crossings.sortedBy { it.timestampNs }.map { it.copy(eventId=nextEventId++) }
         return AiTrackingFrame(accepted+predicted,orderedCrossings,diag,raw.size,candidates.size,tracks.values.count { it.state==AiTrackState.CONFIRMED },tracks.values.count { it.state==AiTrackState.TEMPORARILY_LOST },suppressed.size,reassociated.size)

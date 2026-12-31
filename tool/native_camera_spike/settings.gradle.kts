@@ -5,3 +5,5 @@ dependencyResolutionManagement {
 }
 rootProject.name = "GranVolpeNativeCameraSpike"
 include(":app")
+include(":gran-volpe-camera-core")
+project(":gran-volpe-camera-core").projectDir = file("../../packages/gran_volpe_camera/android/core")

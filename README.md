@@ -2,6 +2,10 @@
 
 A new Flutter project.
 
+## Native camera integration (010.5.0)
+
+The first local Flutter integration lives in [`packages/gran_volpe_camera`](packages/gran_volpe_camera) and shares its Android Kotlin core with the independent Camera Lab app. A debug-only diagnostics screen exercises the typed Flutter/Kotlin bridge with explicitly simulated events. CameraX operations remain `NOT_IMPLEMENTED` in the plugin until the native lifecycle is extracted. See the [integration architecture](tool/native_camera_spike/FLUTTER_INTEGRATION.md) and [mission report](dist/mission-010.5.0-report.md) for boundaries, timestamp policy, validation, and remaining work.
+
 ## Sviluppo Web con origine stabile
 
 Per mantenere gli stessi dati SQLite Web tra un avvio e l'altro, usa sempre

@@ -1,5 +1,9 @@
 # Motore AI persone (spike 2.0)
 
+## Condivisione nativa (010.5.0)
+
+Le primitive pure Kotlin di tracking e scheduling AI sono condivise con Gran Volpe Plus tramite `packages/gran_volpe_camera/android/core`; Camera Lab continua a usarle come dipendenza Gradle. I detector Android, gli asset SSD/EfficientDet, MediaPipe/TFLite, preprocessing frame e lifecycle restano nel laboratorio. Gli asset non sono stati duplicati né spostati. Il plugin Flutter dichiara le configurazioni e le capacità, ma le operazioni d'inferenza restituiscono `NOT_IMPLEMENTED` finché CameraX e i detector non vengono esposti da un servizio nativo condiviso.
+
 ## Detector sperimentale 2.6-spike
 
 La SSD MobileNet V1 resta la baseline e il valore predefinito. È disponibile come selezione persistente per il prossimo avvio anche EfficientDet-Lite0 INT8, tramite MediaPipe Tasks Vision 1.5.0 (CPU) e il modello locale `efficientdet_lite0_int8.tflite`. L'asset è il file ufficiale Google MediaPipe Object Detector: input RGB `1×320×320 uint8`, normalizzazione quantizzata scale `0.0078125`, zero point `127`; output ancore grezze `[1,19206,4]` e punteggi `[1,19206,90]`; il task runtime decodifica le ancore. La classe viene scelta dal nome incorporato `person`, non dall'indice di output SSD. Il modello è circa 4.60 MB, SHA-256 `0720bf247bd76e6594ea28fa9c6f7c5242be774818997dbbeffc4da460c723bb`.

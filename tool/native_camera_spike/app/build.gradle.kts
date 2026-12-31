@@ -44,6 +44,7 @@ android {
 }
 
 dependencies {
+    implementation(project(":gran-volpe-camera-core"))
     val cameraX = "1.6.2"
     implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.activity:activity-ktx:1.11.0")

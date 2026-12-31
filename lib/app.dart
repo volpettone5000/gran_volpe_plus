@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/foundation.dart';
 
 import 'features/athletes/domain/athlete_repository.dart';
 import 'features/athletes/presentation/athlete_directory_screen.dart';
@@ -8,6 +9,7 @@ import 'features/capture_media/data/local_camera_capture_source.dart';
 import 'features/capture_media/data/outbox_capture_archive.dart';
 import 'features/capture_media/presentation/capture_camera_screen.dart';
 import 'features/capture_connection/presentation/capture_pairing_screen.dart';
+import 'features/camera_diagnostics/presentation/camera_diagnostics_screen.dart';
 import 'features/home/presentation/home_screen.dart';
 import 'features/races/domain/race_repository.dart';
 import 'features/races/domain/race_participation_repository.dart';
@@ -104,6 +106,13 @@ class GranVolpePlusApp extends StatelessWidget {
                   ),
                 );
               },
+        onOpenCameraDiagnostics: kDebugMode
+            ? (context) => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => const CameraDiagnosticsScreen(),
+                ),
+              )
+            : null,
       ),
     );
   }

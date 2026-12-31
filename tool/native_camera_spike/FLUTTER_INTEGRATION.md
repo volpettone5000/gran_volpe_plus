@@ -1,6 +1,16 @@
 ﻿# GranVolpePlus native camera integration
 
-Status: architecture and contracts only. The Flutter application, database, and spike lifecycle have not been connected or changed by this document. `NativeCameraContracts.kt` is a dependency-free contract draft; no Flutter bridge or production service implementation exists yet.
+Status: mission 010.5.0 implemented as a local Android library, Flutter plugin facade, and debug diagnostic flow. The native CameraX lifecycle is still owned by the spike app; the plugin reports native camera operations as `NOT_IMPLEMENTED`. The debug simulation exercises the channel end to end and is explicitly marked `SIMULATED`. No camera frame or JPEG crosses the Flutter channels.
+
+## Implemented integration boundary (010.5.0)
+
+`packages/gran_volpe_camera/android/core` is an Android library shared by the spike application and Flutter plugin. It contains platform-independent camera event contracts, geometry, AI scheduling and tracking primitives. `packages/gran_volpe_camera` is a local Flutter plugin with a typed Dart facade and Android MethodChannel/EventChannel implementation. The Flutter app depends on it by local path. `CameraDiagnosticsScreen` is reachable only in debug builds; it shows engine capabilities and status and can request explicitly simulated events/photos. The production race and capture screens do not consume camera events yet.
+
+The plugin surface covers support/capability discovery, engine info/status, initialization, configuration, start/stop, event/photo snapshots and disposal. Methods requiring CameraX return `NOT_IMPLEMENTED`, because the spike's camera lifecycle has not been moved. No runtime permission is requested by the diagnostic flow. `CrossingEventV2` carries schema version, stable event/session IDs, origin, source clock domain, native monotonic nanoseconds as decimal text, optional UTC milliseconds, normalized point, direction, certainty flags and typed photo references. Native nanosecond values are strings on the wire and `BigInt` in Dart, avoiding JavaScript number precision loss. Simulated events use Android elapsed-realtime and never claim UTC.
+
+The module boundary does not change `RacePassage`, the SQLite schema, race timing, or attribution. A candidate camera event is not an official passage. Production connection requires a later CameraX adapter and measured clock correlation, then an operator attribution flow and a separately reviewed persistence migration if native event IDs must be stored.
+
+Gradle settings include the shared library in both the spike and Flutter Android builds. Keep its source package stable while consumers are wired. The dependency table below describes the current implementation; “shared core” entries are now extracted rather than planned.
 
 ## Existing repository architecture (read-only review)
 
@@ -8,7 +18,7 @@ The race feature is divided into domain, application, data, and presentation lay
 
 The capture feature has `CaptureSource`, `CaptureFrame`, `CapturedPhoto`, `CaptureCoordinator`, and capture outbox contracts. The current Flutter local camera source wraps the Flutter `camera` plugin and owns preview and photo capture; its plugin backend currently exposes an empty analysis-frame stream. The capture connection feature already models paired external sources and local HTTPS transfer through source IDs, authenticated session bindings, and outbox/inbox stores. These are useful seams for later work, but are separate from the CameraX spike and were not modified.
 
-The current native spike still has a broad `MainActivity`: it binds CameraX Preview and ImageAnalysis, owns the frame ring and JPEG queues, calls the detector, records motion events, draws diagnostic UI, and exports files. Mode F now obtains the PreviewView `OutputTransform` and maps each `ImageProxy` with CameraX `CoordinateTransform` through the shared ViewPort; a synthetic Android instrumentation test compiles, while physical Redmi alignment still needs confirmation. `MotionCore.kt` is ordinary Kotlin and now has a `DetectionEngine` interface, `ClassicMotionDetector`, generic observations, canonical geometry, and synthetic replay. Those core types are not yet extracted into a library. `NativeCameraContracts.kt` defines the proposed platform-neutral service boundary, but `MainActivity` does not yet implement or consume it.
+The current native spike still has a broad `MainActivity`: it binds CameraX Preview and ImageAnalysis, owns the frame ring and JPEG queues, calls the detector, records motion events, draws diagnostic UI, and exports files. Mode F obtains the PreviewView `OutputTransform` and maps each `ImageProxy` with CameraX `CoordinateTransform` through the shared ViewPort; physical Redmi alignment still needs confirmation. Pure geometry and AI scheduling/tracking primitives are extracted into the shared core, while CameraX acquisition and lifecycle remain in `MainActivity`. The V1 spike contracts remain there for backwards compatibility; the plugin-facing V2 contract is in the shared core. The activity does not yet consume the plugin service boundary.
 
 ## Proposed component boundary
 
@@ -18,7 +28,7 @@ Flutter race UI / RaceTimingController
   - consumes structured events and photo references
              │ local plugin API: commands + event stream
              ▼
-Flutter plugin facade (future, not implemented)
+Flutter plugin facade (`packages/gran_volpe_camera`; typed channel bridge implemented)
   - Dart API and versioned serialization only; never transports frame pixels
              │ Pigeon-generated API or MethodChannel + EventChannel
              ▼
@@ -61,7 +71,7 @@ The contract currently names these operations: `initializeCamera`, `configureCam
 
 The event stream is a notification path, not the only record. `getDetectedEvents` and `getEventPhotos` provide snapshots so a Flutter consumer can recover after a screen or stream subscription is recreated. Commands must be serialized in the native service. Stop rejects new crossings, finishes bounded photo work, freezes one immutable session snapshot, then returns that snapshot. `dispose` releases CameraX, listeners, executors, leases, and surface resources even after an error.
 
-The proposed Flutter plugin can use Pigeon for typed command/event DTOs, or MethodChannel commands with an EventChannel stream. Keep serialization versioned and opaque identifiers stable. Use a platform interface so a fake implementation can test Flutter consumers. No bridge is implemented in this mission.
+The local Flutter plugin uses typed Dart models over MethodChannel commands and an EventChannel stream. Serialization is versioned and identifiers are stable. A fake/simulated engine seam supports Flutter tests. CameraX operations remain explicitly `NOT_IMPLEMENTED`; the debug simulation verifies only channel and model behavior.
 
 ## Crossing event schema
 
@@ -121,7 +131,7 @@ After the core boundary stabilizes, create a local Flutter plugin package (for e
 - **C, phone as external camera to PC:** existing capture connection has pairing, source IDs, heartbeat, and local HTTPS transfer concepts. Crossing timestamp sync and native-camera event transport still need explicit design; no network changes are made here.
 - **D, multiple camera devices:** include device/source IDs in session and photo references, namespace event IDs, and preserve per-device clock uncertainty. Multi-camera association is future work.
 
-Open items: the contracts are not yet implemented by an Android service; the spike remains monolithic; no Flutter bridge or tests exist; persistent diagnostic observation replay is implemented with bounded versioned storage but excludes raw pixels; session restoration remains open; Android permission and texture lifecycle need instrumentation tests; physical CameraX transform alignment and sensor-clock correlation need device validation; event uncertainty needs a documented calibrated estimate; Flutter passage persistence needs an explicit idempotent native-event reference design; and remote/multi-device synchronization remains unimplemented. These limits are intentional boundaries for the next migration steps, not claims that the main app has been integrated.
+Open items: the CameraX service is not yet implemented behind the plugin; acquisition and lifecycle remain in the spike activity; persistent diagnostic observation replay remains separate and excludes raw pixels; session restoration remains open; Android permission and texture lifecycle need instrumentation tests; physical CameraX transform alignment and sensor-clock correlation need device validation; event uncertainty needs a documented calibrated estimate; Flutter passage persistence needs an explicit idempotent native-event reference design; and remote/multi-device synchronization remains unimplemented. The debug diagnostics screen exercises the bridge but does not connect events to race timing.
 
 
 ## AI engine boundary (2.0-spike)

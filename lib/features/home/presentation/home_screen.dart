@@ -10,6 +10,7 @@ class HomeScreen extends StatelessWidget {
     this.onOpenAthletes,
     this.onOpenCapturePairing,
     this.onOpenCaptureCamera,
+    this.onOpenCameraDiagnostics,
   });
 
   final ValueChanged<BuildContext>? onCreateRace;
@@ -17,6 +18,7 @@ class HomeScreen extends StatelessWidget {
   final ValueChanged<BuildContext>? onOpenAthletes;
   final ValueChanged<BuildContext>? onOpenCapturePairing;
   final ValueChanged<BuildContext>? onOpenCaptureCamera;
+  final ValueChanged<BuildContext>? onOpenCameraDiagnostics;
 
   @override
   Widget build(BuildContext context) {
@@ -83,6 +85,17 @@ class HomeScreen extends StatelessWidget {
                             ? null
                             : () => onOpenCaptureCamera!(context),
                       ),
+                      if (onOpenCameraDiagnostics != null) ...[
+                        const SizedBox(height: 16),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: OutlinedButton.icon(
+                            onPressed: () => onOpenCameraDiagnostics!(context),
+                            icon: const Icon(Icons.developer_mode_outlined),
+                            label: const Text('Diagnostica camera · sviluppo'),
+                          ),
+                        ),
+                      ],
                     ],
                   ),
                 ),

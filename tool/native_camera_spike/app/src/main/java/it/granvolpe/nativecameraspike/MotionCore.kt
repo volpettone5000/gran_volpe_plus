@@ -7,7 +7,6 @@ import kotlin.math.max
 import kotlin.math.min
 
 enum class MotionLineAxis { VERTICAL, HORIZONTAL }
-enum class MotionDirection { LEFT_TO_RIGHT, RIGHT_TO_LEFT, TOP_TO_BOTTOM, BOTTOM_TO_TOP, BOTH, UNKNOWN }
 enum class MotionReadiness { CALIBRATING, READY, CANDIDATE, CONFIRMED }
 enum class TrackState { NEW, TRACKING, APPROACHING, CROSSED, EXITING, LOST }
 enum class CrossingMode { VALID_DIRECTION, REVERSE_DIRECTION, BOTH_DIRECTIONS }
@@ -38,15 +37,6 @@ object SpikeLayoutPolicy {
         detection -> 420
         landscape -> 180
         else -> 230
-    }
-}
-data class NormalizedPoint(val x:Float,val y:Float) { init { require(x in 0f..1f && y in 0f..1f) } }
-data class FinishLine(val a:NormalizedPoint,val b:NormalizedPoint,val validSide:Int=1) {
-    init { require(validSide==1 || validSide == -1);require(kotlin.math.hypot((b.x-a.x).toDouble(),(b.y-a.y).toDouble())>=.06) { "Segmento traguardo troppo corto" } }
-    companion object {
-        val FRONT=FinishLine(NormalizedPoint(.15f,.78f),NormalizedPoint(.85f,.78f))
-        val OBLIQUE=FinishLine(NormalizedPoint(.18f,.76f),NormalizedPoint(.82f,.62f))
-        val LATERAL=FinishLine(NormalizedPoint(.5f,.10f),NormalizedPoint(.5f,.90f))
     }
 }
 data class NormalizedCrop(val left:Float=0f,val top:Float=0f,val right:Float=1f,val bottom:Float=1f) {
@@ -137,23 +127,6 @@ object DetectionReplay {
     }
 }
 
-data class LineCrossing(val fraction:Float,val point:NormalizedPoint,val segmentFraction:Float,val fromSide:Int,val toSide:Int)
-object FinishLineGeometry {
-    fun signedDistance(line:FinishLine,p:NormalizedPoint):Float {
-        val dx=line.b.x-line.a.x;val dy=line.b.y-line.a.y
-        return (dx*(p.y-line.a.y)-dy*(p.x-line.a.x))/kotlin.math.hypot(dx.toDouble(),dy.toDouble()).toFloat()
-    }
-    fun intersection(line:FinishLine,from:NormalizedPoint,to:NormalizedPoint):LineCrossing? {
-        val d0=signedDistance(line,from);val d1=signedDistance(line,to)
-        if(d0==d1 || d0*d1>0f) return null
-        val fraction=(d0/(d0-d1)).coerceIn(0f,1f)
-        val x=from.x+(to.x-from.x)*fraction;val y=from.y+(to.y-from.y)*fraction
-        val dx=line.b.x-line.a.x;val dy=line.b.y-line.a.y;val lengthSquared=dx*dx+dy*dy
-        val segmentFraction=((x-line.a.x)*dx+(y-line.a.y)*dy)/lengthSquared
-        return LineCrossing(fraction,NormalizedPoint(x.coerceIn(0f,1f),y.coerceIn(0f,1f)),segmentFraction,if(d0<0f)-1 else 1,if(d1<0f)-1 else 1)
-    }
-}
-
 object PreviewCoordinateMapper {
     fun previewToImage(u0: Float,v0: Float,w: Int,h: Int,rotation: Int,viewWidth: Int,viewHeight: Int,crop:NormalizedCrop=NormalizedCrop.FULL): Pair<Float,Float> {
         val p=CanonicalFrameGeometry(w,h,rotation,viewWidth,viewHeight,crop).previewToAnalysis(u0,v0)
@@ -178,9 +151,6 @@ class BoundedRequestGate(capacity:Int) {
     private val capacity=capacity
 }
 
-data class NormalizedZone(val left: Float = .22f, val top: Float = .14f, val right: Float = .78f, val bottom: Float = .88f) {
-    init { require(left in 0f..1f && top in 0f..1f && right in 0f..1f && bottom in 0f..1f && left < right && top < bottom) }
-}
 object FinishGeometryPresets {
     val FRONT_ZONE=NormalizedZone(.05f,.05f,.95f,.95f)
     val FRONT_LINE=FinishLine(NormalizedPoint(.15f,.67f),NormalizedPoint(.85f,.67f),validSide=1)
