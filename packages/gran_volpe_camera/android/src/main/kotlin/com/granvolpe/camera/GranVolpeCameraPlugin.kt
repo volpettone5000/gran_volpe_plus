@@ -11,6 +11,11 @@ import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.view.View
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
 import android.widget.FrameLayout
 import android.os.Build
 import android.os.SystemClock
@@ -53,6 +58,19 @@ import it.granvolpe.nativecameraspike.NativePhotoAvailability
 import it.granvolpe.nativecameraspike.NativeTimestampDomain
 import it.granvolpe.nativecameraspike.NormalizedCrossingPoint
 import it.granvolpe.nativecameraspike.StableCameraEventId
+import it.granvolpe.nativecameraspike.EfficientDetLite0Engine
+import it.granvolpe.nativecameraspike.AiPersonDetection
+import it.granvolpe.nativecameraspike.AiPersonTrackingCore
+import it.granvolpe.nativecameraspike.AiTrackingConfig
+import it.granvolpe.nativecameraspike.AiTrackState
+import it.granvolpe.nativecameraspike.AiReferenceMode
+import it.granvolpe.nativecameraspike.FinishLine
+import it.granvolpe.nativecameraspike.NormalizedPoint
+import it.granvolpe.nativecameraspike.NormalizedZone
+import it.granvolpe.nativecameraspike.LatestFrameSlot
+import it.granvolpe.nativecameraspike.MotionDirection
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import java.util.UUID
 import org.json.JSONObject
 
@@ -98,6 +116,7 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
     private val emittedEvents = mutableSetOf<String>()
     private var activity: Activity? = null
     private var previewView: PreviewView? = null
+    private var aiOverlayView: AiOverlayView? = null
     private var cameraProvider: ProcessCameraProvider? = null
     private var analyzerExecutor: java.util.concurrent.ExecutorService? = null
     private var sessionIdReal: String? = null
@@ -158,10 +177,48 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
     }
     private var permissionResult: MethodChannel.Result? = null
     private var acquisitionActive = false
+    @Volatile private var aiEnabled = true
+    @Volatile private var aiTracking = "H"
+    @Volatile private var aiFpsRequested = 15
+    @Volatile private var aiLine = FinishLine.FRONT
+    private var aiDetector: EfficientDetLite0Engine? = null
+    private val aiTracker = AiPersonTrackingCore(AiTrackingConfig(byteTrackTwoStageEnabled = true))
+    private val aiWorker = Executors.newSingleThreadExecutor { runnable -> Thread(runnable, "gvp-camera-ai") }
+    private val aiLock = Any()
+    private data class YuvPlaneCopy(val bytes: ByteArray, val rowStride: Int, val pixelStride: Int)
+    private data class AiFrame(
+        val planes: List<YuvPlaneCopy>, val width: Int, val height: Int,
+        val previewToImageValues: FloatArray, val previewWidth: Int, val previewHeight: Int,
+        val sourceNs: Long, val frameId: Long, val copyDurationNs: Long,
+    )
+    private val pendingAiFrame = LatestFrameSlot<AiFrame>()
+    private var aiWorkerBusy = false
+    private var aiLastAcceptedNs = 0L
+    private var aiFrameSequence = 0L
+    private var aiSubmitted = 0L
+    private var aiCompleted = 0L
+    private var aiReplaced = 0L
+    private var aiLatencyTotalNs = 0L
+    private var aiPreprocessTotalNs = 0L
+    private var aiPreprocessFrames = 0L
+    private val aiLatencyWindow = java.util.ArrayDeque<Long>()
+    private var aiActiveTracks = 0
+    private var aiCrossings = 0
+    private var aiUncertain = 0
+    private var aiEventSequence = 0L
+    private var aiSessionId: String? = null
+    private val aiEmitted = mutableSetOf<String>()
     private var lifecycleObserver: LifecycleEventObserver? = null
 
     override fun onAttachedToEngine(binding: FlutterPlugin.FlutterPluginBinding) {
         context = binding.applicationContext
+        context.getSharedPreferences("gran_volpe_camera", Context.MODE_PRIVATE).let { prefs ->
+            aiEnabled = prefs.getBoolean("aiEnabled", true)
+            aiTracking = prefs.getString("tracking", "H") ?: "H"
+            aiFpsRequested = prefs.getInt("inferenceFps", 15)
+            aiLine = FinishLine(NormalizedPoint(prefs.getFloat("lineAx", .15f), prefs.getFloat("lineAy", .78f)),
+                NormalizedPoint(prefs.getFloat("lineBx", .85f), prefs.getFloat("lineBy", .78f)), prefs.getInt("validSide", 1))
+        }
         methods = MethodChannel(binding.binaryMessenger, "com.granvolpe.camera/methods")
         events = EventChannel(binding.binaryMessenger, "com.granvolpe.camera/events")
         methods.setMethodCallHandler(this)
@@ -174,6 +231,7 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
         events.setStreamHandler(null)
         sink = null
         stopCamera()
+        closeAiWorker()
         emittedEvents.clear()
         sessionId = null
     }
@@ -191,8 +249,10 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                 "platformSupported" to (sdkSupported() && hasCamera()),
                 "engineImplementation" to "REAL CameraX",
                 "preview" to "REAL CameraX PlatformView",
-                "liveDetection" to "REAL ImageAnalysis; no AI",
+                "liveDetection" to "REAL CameraX ImageAnalysis + offline EfficientDet Lite0 INT8 (API 28+)",
                 "photoCapture" to "NOT_IMPLEMENTED",
+                "aiMinimumApi" to 28,
+                "aiSupported" to (Build.VERSION.SDK_INT >= 28),
             ))
             "getEngineInfo" -> result.success(mapOf(
                 "name" to "Gran Volpe Camera bridge",
@@ -209,6 +269,21 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                 lockAeTargetFps = args["lockAeTargetFps"] == true
                 geometryEveryFrame = args["geometryEveryFrame"] != false
                 usePerformancePreview = args["usePerformancePreview"] == true
+                aiEnabled = args["aiEnabled"] != false
+                aiTracking = if (args["tracking"] == "STANDARD") "STANDARD" else "H"
+                aiFpsRequested = (args["inferenceFps"] as? Number)?.toInt()?.coerceIn(1, 15) ?: 15
+                val a = args["lineA"] as? Map<*, *>
+                val b = args["lineB"] as? Map<*, *>
+                val ax = (a?.get("x") as? Number)?.toFloat() ?: .15f
+                val ay = (a?.get("y") as? Number)?.toFloat() ?: .78f
+                val bx = (b?.get("x") as? Number)?.toFloat() ?: .85f
+                val by = (b?.get("y") as? Number)?.toFloat() ?: .78f
+                aiLine = FinishLine(NormalizedPoint(ax, ay), NormalizedPoint(bx, by),
+                    if ((args["validSide"] as? Number)?.toInt() == -1) -1 else 1)
+                context.getSharedPreferences("gran_volpe_camera", Context.MODE_PRIVATE).edit()
+                    .putBoolean("aiEnabled", aiEnabled).putString("tracking", aiTracking)
+                    .putInt("inferenceFps", aiFpsRequested).putFloat("lineAx", ax).putFloat("lineAy", ay)
+                    .putFloat("lineBx", bx).putFloat("lineBy", by).putInt("validSide", aiLine.validSide).apply()
                 result.success(mapOf("status" to "OK", "operation" to "configure"))
             }
             "start" -> start(result)
@@ -229,6 +304,24 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                 "callbackIntervalP95Ms" to callbackIntervals.summaryMs()["p95Ms"],
                 "sensorTimestampNs" to sensorTimestampNs?.toString(), "health" to health(),
                 "performance" to performanceSnapshot(),
+                "aiEnabled" to aiEnabled, "aiDetector" to "EfficientDet-Lite0 INT8",
+                "aiTracking" to aiTracking, "aiRequestedFps" to aiFpsRequested,
+                "aiSubmitted" to aiSubmitted, "aiCompleted" to aiCompleted,
+                "aiInferenceFps" to aiRate(), "aiLatencyMeanMs" to aiMeanLatencyMs(),
+                "aiLatencyP50Ms" to aiLatencyPercentile(.50), "aiLatencyP95Ms" to aiLatencyPercentile(.95),
+                "aiLatencyP99Ms" to aiLatencyPercentile(.99), "aiPendingReplacements" to aiReplaced,
+                "aiActiveTracks" to aiActiveTracks, "aiCrossings" to aiCrossings,
+                "aiUncertain" to aiUncertain, "aiHealth" to when {
+                    Build.VERSION.SDK_INT < 28 -> "UNSUPPORTED_API"
+                    !aiEnabled -> "OFF"
+                    aiDetector == null -> "INITIALIZING"
+                    else -> "READY"
+                },
+                "aiPreprocessMeanMs" to synchronized(aiLock) { if (aiPreprocessFrames == 0L) 0.0 else aiPreprocessTotalNs / aiPreprocessFrames / 1e6 },
+                "memoryPssKb" to android.os.Debug.MemoryInfo().let { memory -> android.os.Debug.getMemoryInfo(memory); memory.totalPss },
+                "thermalStatus" to if (Build.VERSION.SDK_INT >= 29) (context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).currentThermalStatus else -1,
+                "lineA" to mapOf("x" to aiLine.a.x.toDouble(), "y" to aiLine.a.y.toDouble()),
+                "lineB" to mapOf("x" to aiLine.b.x.toDouble(), "y" to aiLine.b.y.toDouble()), "validSide" to aiLine.validSide,
                 "sessionDurationMs" to sessionDurationNs() / 1e6,
                 "sensorTimestampFirstNs" to analyzerFirstTimestampNs?.toString(),
                 "sensorTimestampLastNs" to analyzerLastTimestampNs?.toString(),
@@ -255,7 +348,7 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                 "geometryEveryFrame" to geometryEveryFrame,
                 "geometry" to measuredGeometry,
             ))
-            "dispose" -> { stopCamera(); result.success(mapOf("status" to "OK")) }
+            "dispose" -> { stopCamera(); closeAiWorker(); result.success(mapOf("status" to "OK")) }
             "simulateDiagnosticEvent" -> emitSimulatedEvent(result)
             "simulatePhotoAvailable" -> emitSimulatedPhoto(call, result)
             else -> result.notImplemented()
@@ -306,6 +399,14 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
             result.success(operation("UNAVAILABLE", "start", "Inizializza il permesso e attendi la PreviewView")); return
         }
         try {
+            if (aiEnabled && Build.VERSION.SDK_INT >= 28 && aiDetector == null) aiDetector = EfficientDetLite0Engine(context)
+            aiTracker.reset()
+            aiSessionId = null
+            aiEmitted.clear(); aiEventSequence = 0L; aiSubmitted = 0L; aiCompleted = 0L; aiReplaced = 0L
+            aiCrossings = 0; aiUncertain = 0; aiActiveTracks = 0; aiLatencyTotalNs = 0L; aiLatencyWindow.clear()
+            aiPreprocessTotalNs = 0L; aiPreprocessFrames = 0L
+            aiLastAcceptedNs = 0L
+            aiTracker.config = AiTrackingConfig(byteTrackTwoStageEnabled = aiTracking == "H")
             analyzerExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
             val selector = ResolutionSelector.Builder()
                 .setAspectRatioStrategy(
@@ -360,7 +461,7 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
             lastCallbackAtNs = 0L
             firstCallbackAtNs = 0L
             startedAtNs = SystemClock.elapsedRealtimeNanos(); lastFrameNs = 0L
-            sessionIdReal = UUID.randomUUID().toString(); acquisitionActive = true
+            sessionIdReal = UUID.randomUUID().toString(); aiSessionId = sessionIdReal; acquisitionActive = true
             host.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
             val analyzerSessionId = sessionIdReal
             analysis.setAnalyzer(analyzerExecutor!!) { image ->
@@ -385,8 +486,8 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                 try {
                     if (acquisitionActive && sessionIdReal == analyzerSessionId) {
                         measureGeometry(image)?.let(geometryDurations::add)
+                        if (aiEnabled && Build.VERSION.SDK_INT >= 28) copyAndSubmitAiFrame(image)
                     }
-                    // The analyzer is intentionally empty beyond geometry and telemetry.
                 }
                 catch (error: Throwable) {
                     android.util.Log.e("GranVolpeCamera", "ImageAnalysis callback failed", error)
@@ -451,6 +552,9 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
         val wasActive = acquisitionActive
         if (wasActive) stoppedAtNs = SystemClock.elapsedRealtimeNanos()
         acquisitionActive = false
+        synchronized(aiLock) { pendingAiFrame.clear(); aiTracker.reset(); aiActiveTracks = 0 }
+        aiSessionId = null
+        activity?.runOnUiThread { aiOverlayView?.setPeople(emptyList()) }
         previewStreamObserver?.let { observer -> previewView?.previewStreamState?.removeObserver(observer) }
         previewStreamObserver = null
         previewLayoutListener?.let { listener -> previewView?.removeOnLayoutChangeListener(listener) }
@@ -519,6 +623,24 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
         "geometryProcessed" to geometryProcessed,
         "geometrySkipped" to geometrySkipped,
         "geometryEveryFrame" to geometryEveryFrame,
+        "aiEnabled" to aiEnabled,
+        "aiDetector" to "EfficientDet-Lite0 INT8",
+        "aiTracking" to aiTracking,
+        "aiRequestedFps" to aiFpsRequested,
+        "aiSubmitted" to aiSubmitted,
+        "aiCompleted" to aiCompleted,
+        "aiInferenceFps" to aiRate(),
+        "aiLatencyMeanMs" to aiMeanLatencyMs(),
+        "aiLatencyP50Ms" to aiLatencyPercentile(.50),
+        "aiLatencyP95Ms" to aiLatencyPercentile(.95),
+        "aiLatencyP99Ms" to aiLatencyPercentile(.99),
+        "aiPendingReplacements" to aiReplaced,
+        "aiPreprocessMeanMs" to synchronized(aiLock) { if (aiPreprocessFrames == 0L) 0.0 else aiPreprocessTotalNs / aiPreprocessFrames / 1e6 },
+        "aiActiveTracks" to aiActiveTracks,
+        "aiCrossings" to aiCrossings,
+        "aiUncertain" to aiUncertain,
+        "memoryPssKb" to android.os.Debug.MemoryInfo().let { memory -> android.os.Debug.getMemoryInfo(memory); memory.totalPss },
+        "thermalStatus" to if (Build.VERSION.SDK_INT >= 29) (context.getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).currentThermalStatus else -1,
     )
 
     private fun operation(status: String, name: String, message: String? = null) = mapOf("status" to status, "operation" to name, "message" to message)
@@ -588,6 +710,152 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
         return (SystemClock.elapsedRealtimeNanos() - started).coerceAtLeast(0L)
     }
 
+    private fun copyAndSubmitAiFrame(image: androidx.camera.core.ImageProxy) {
+        val now = SystemClock.elapsedRealtimeNanos()
+        val interval = 1_000_000_000L / aiFpsRequested.coerceIn(1, 15)
+        synchronized(aiLock) { if (now - aiLastAcceptedNs < interval) return; aiLastAcceptedNs = now }
+        val view = previewView ?: return
+        val preview = previewOutputTransform ?: return
+        val previewToImage = android.graphics.Matrix()
+        CoordinateTransform(preview, imageTransformFactory.getOutputTransform(image)).transform(previewToImage)
+        val preprocessStarted = SystemClock.elapsedRealtimeNanos()
+        if (image.planes.size < 3) return
+        val planes = image.planes.map { plane ->
+            val source = plane.buffer.duplicate()
+            val bytes = ByteArray(source.remaining())
+            source.get(bytes)
+            YuvPlaneCopy(bytes, plane.rowStride, plane.pixelStride)
+        }
+        val frame = AiFrame(planes, image.width, image.height,
+            FloatArray(9).also(previewToImage::getValues), view.width, view.height,
+            image.imageInfo.timestamp, ++aiFrameSequence, SystemClock.elapsedRealtimeNanos()-preprocessStarted)
+        var launch = false
+        synchronized(aiLock) {
+            if (!acquisitionActive || aiSessionId == null) return
+            aiSubmitted++
+            if (aiWorkerBusy) {
+                pendingAiFrame.replace(frame)?.let { aiReplaced++ }
+            } else { aiWorkerBusy = true; launch = true }
+        }
+        if (launch) runAiWorker(frame, aiSessionId!!)
+    }
+
+    /** BT.601 YUV_420_888 sampling honors each plane's row and pixel stride. */
+    private fun letterboxRgb320(frame: AiFrame): Bitmap? {
+        val width = frame.width; val height = frame.height
+        val yp = frame.planes[0]; val up = frame.planes[1]; val vp = frame.planes[2]
+        val pixels = IntArray(320 * 320) { Color.BLACK }
+        val previewWidth = frame.previewWidth; val previewHeight = frame.previewHeight
+        val scale = minOf(320f / previewWidth.coerceAtLeast(1), 320f / previewHeight.coerceAtLeast(1))
+        val drawW = previewWidth * scale; val drawH = previewHeight * scale
+        val padX = (320f-drawW)/2f; val padY = (320f-drawH)/2f
+        val transform = frame.previewToImageValues
+        for (dy in 0 until 320) for (dx in 0 until 320) {
+            val px = (dx-padX)/scale; val py = (dy-padY)/scale
+            if (px < 0f || py < 0f || px >= previewWidth || py >= previewHeight) continue
+            // OutputTransform is affine. Apply its matrix coefficients directly here:
+            // Matrix.mapPoints inside the 320×320 loop caused avoidable JNI/array work.
+            val sx = (transform[0]*px + transform[1]*py + transform[2]).toInt().coerceIn(0,width-1)
+            val sy = (transform[3]*px + transform[4]*py + transform[5]).toInt().coerceIn(0,height-1)
+            val yy = yp.bytes[sy * yp.rowStride + sx * yp.pixelStride].toInt() and 255
+            val cx = sx / 2; val cy = sy / 2
+            val uu = (up.bytes[cy * up.rowStride + cx * up.pixelStride].toInt() and 255) - 128
+            val vv = (vp.bytes[cy * vp.rowStride + cx * vp.pixelStride].toInt() and 255) - 128
+            val c = (yy - 16).coerceAtLeast(0)
+            val red = ((298*c+409*vv+128) shr 8).coerceIn(0,255)
+            val green = ((298*c-100*uu-208*vv+128) shr 8).coerceIn(0,255)
+            val blue = ((298*c+516*uu+128) shr 8).coerceIn(0,255)
+            pixels[dy * 320 + dx] = -0x1000000 or (red shl 16) or (green shl 8) or blue
+        }
+        return Bitmap.createBitmap(320, 320, Bitmap.Config.ARGB_8888).also { it.setPixels(pixels, 0, 320, 0, 0, 320, 320) }
+    }
+
+    private fun runAiWorker(first: AiFrame, ownerSession: String) {
+        aiWorker.execute {
+            var frame: AiFrame? = first
+            try {
+                while (frame != null) {
+                    val current = frame!!; val startNs = SystemClock.elapsedRealtimeNanos()
+                    try {
+                        if (acquisitionActive && aiSessionId == ownerSession) {
+                            val preprocessStarted = SystemClock.elapsedRealtimeNanos()
+                            val rgb = letterboxRgb320(current)
+                            val detections = try { rgb?.let { aiDetector?.detect(it).orEmpty() }.orEmpty() }
+                                finally { rgb?.recycle() }
+                            synchronized(aiLock) {
+                                aiPreprocessTotalNs += current.copyDurationNs + (SystemClock.elapsedRealtimeNanos()-preprocessStarted)
+                                aiPreprocessFrames++
+                            }
+                            val persons = detections.mapNotNull { item ->
+                                val l = (item.left/320f).coerceIn(0f,.998f); val t = (item.top/320f).coerceIn(0f,.998f)
+                                val r = (item.right/320f).coerceIn(l+.002f,1f); val b = (item.bottom/320f).coerceIn(t+.002f,1f)
+                                AiPersonDetection(NormalizedZone(l,t,r,b),item.confidence,item.classId)
+                            }
+                            val tracked = aiTracker.update(persons,current.sourceNs,aiLine)
+                            synchronized(aiLock) {
+                                val cost = SystemClock.elapsedRealtimeNanos()-startNs
+                                aiCompleted++; aiLatencyTotalNs += cost; aiLatencyWindow.addLast(cost)
+                                while (aiLatencyWindow.size > 512) aiLatencyWindow.removeFirst()
+                                aiActiveTracks = tracked.confirmedCount
+                            }
+                            val overlayPeople = tracked.observations.map { person ->
+                                AiOverlayView.Person(person.bounds, person.trackId, person.confidence, person.state.name)
+                            }
+                            activity?.runOnUiThread { if (aiSessionId == ownerSession) aiOverlayView?.setPeople(overlayPeople) }
+                            tracked.crossings.forEach { emitAiCrossing(ownerSession,current.sourceNs,it) }
+                        }
+                    } catch (error: Throwable) {
+                        android.util.Log.e("GranVolpeCamera","EfficientDet frame failed",error)
+                        emitFailure("AI_INFERENCE_FAILED",error.message ?: "Inferenza fallita")
+                    }
+                    synchronized(aiLock) {
+                        frame = if (acquisitionActive && aiSessionId == ownerSession) pendingAiFrame.take()
+                            else pendingAiFrame.clear()
+                        if (frame == null) aiWorkerBusy = false
+                    }
+                }
+            } finally { synchronized(aiLock) { aiWorkerBusy = false } }
+        }
+    }
+
+    private fun emitAiCrossing(ownerSession: String, sensorNs: Long, crossing: it.granvolpe.nativecameraspike.AiCrossing) {
+        if (!acquisitionActive || aiSessionId != ownerSession) return
+        val nextSequence = aiEventSequence + 1
+        val eventId = StableCameraEventId(ownerSession, nextSequence).value
+        if (!aiEmitted.add(eventId)) return
+        aiEventSequence = nextSequence; aiCrossings++; if (crossing.uncertain) aiUncertain++
+        val direction = crossing.direction.name
+        val event = CrossingEventV2(
+            eventId = eventId, sessionId = ownerSession, deviceId = Build.MODEL ?: "android",
+            sequenceNumber = aiEventSequence,
+            sourceTimestamp = CameraTimestamp(sensorNs, NativeTimestampDomain.ANDROID_SENSOR_UNKNOWN),
+            crossingTimestampNs = crossing.timestampNs,
+            confirmationSensorTimestampNs = crossing.confirmedTimestampNs,
+            confirmationElapsedRealtimeNs = null, estimatedUtcEpochMs = null,
+            timestampUncertaintyNs = crossing.temporalUncertaintyNs,
+            detector = "EfficientDet-Lite0 INT8", tracking = aiTracking, trackIdTemporary = crossing.trackId,
+            confidence = crossing.confidence.toDouble(),
+            crossingPoint = NormalizedCrossingPoint(crossing.crossingPoint.x, crossing.crossingPoint.y),
+            positionAlongSegment = null, geometricDirection = NativeCrossingDirection.valueOf(direction),
+            predominantImageDirection = NativeCrossingDirection.valueOf(direction),
+            classification = if (crossing.uncertain) NativeCrossingClassification.UNCERTAIN else NativeCrossingClassification.CONFIRMED_MOTION,
+            uncertaintyReason = crossing.uncertaintyReason, photoAvailability = NativePhotoAvailability.NOT_IMPLEMENTED,
+            photoReferences = emptyList(), engineVersion = "010.5.1B/shared-core", origin = NativeEventOrigin.LIVE)
+        sink?.success(event.toWireMap())
+    }
+
+    private fun aiRate(): Double = if(sessionDurationNs()<=0L) 0.0 else aiCompleted*1e9/sessionDurationNs()
+    private fun aiMeanLatencyMs(): Double = synchronized(aiLock) { if(aiCompleted==0L) 0.0 else aiLatencyTotalNs/aiCompleted/1e6 }
+    private fun aiLatencyPercentile(p: Double): Double = synchronized(aiLock) {
+        if (aiLatencyWindow.isEmpty()) 0.0 else aiLatencyWindow.toList().sorted()[((aiLatencyWindow.size-1)*p).toInt()]/1e6
+    }
+
+    private fun closeAiWorker() {
+        synchronized(aiLock) { pendingAiFrame.clear() }
+        runCatching { aiWorker.execute { runCatching { aiDetector?.close() }; aiDetector = null } }
+        aiWorker.shutdown()
+    }
+
     private inner class PreviewFactory : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
         override fun create(context: Context, viewId: Int, args: Any?): PlatformView = object : PlatformView {
             private val container = FrameLayout(context)
@@ -595,9 +863,28 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                 val preview = PreviewView(context).apply { scaleType = PreviewView.ScaleType.FILL_CENTER; implementationMode = PreviewView.ImplementationMode.COMPATIBLE }
                 container.addView(preview, FrameLayout.LayoutParams(-1, -1))
                 previewView = preview
+                aiOverlayView = AiOverlayView(context)
+                container.addView(aiOverlayView, FrameLayout.LayoutParams(-1, -1))
             }
             override fun getView(): View = container
-            override fun dispose() { stopCamera(); previewView = null }
+            override fun dispose() { stopCamera(); previewView = null; aiOverlayView = null }
+        }
+    }
+
+    private class AiOverlayView(context: Context) : View(context) {
+        data class Person(val bounds: NormalizedZone, val id: Long, val confidence: Float, val state: String)
+        private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.GREEN; style = Paint.Style.STROKE; strokeWidth = 3f }
+        private val textPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE; textSize = 14f; style = Paint.Style.FILL }
+        @Volatile private var people: List<Person> = emptyList()
+        fun setPeople(value: List<Person>) { people = value; invalidate() }
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            people.forEach { p ->
+                val r = RectF(p.bounds.left*width,p.bounds.top*height,p.bounds.right*width,p.bounds.bottom*height)
+                canvas.drawRect(r,boxPaint)
+                canvas.drawText("#${p.id} ${(p.confidence*100).toInt()}% ${p.state}",r.left,(r.top-6).coerceAtLeast(16f),textPaint)
+                canvas.drawCircle((r.left+r.right)/2,r.bottom,5f,boxPaint)
+            }
         }
     }
 
@@ -686,6 +973,8 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
         "deviceId" to deviceId,
         "sequenceNumber" to sequenceNumber.toString(),
         "sourceTimestampNs" to sourceTimestamp.toWireValue(),
+        "crossingTimestampNs" to crossingTimestampNs?.toString(),
+        "confirmationSensorTimestampNs" to confirmationSensorTimestampNs?.toString(),
         "clockDomain" to sourceTimestamp.domain.name,
         "confirmationElapsedRealtimeNs" to confirmationElapsedRealtimeNs?.toString(),
         "estimatedUtcEpochMs" to estimatedUtcEpochMs?.toString(),

@@ -94,6 +94,8 @@ data class CrossingEventV2(
     val deviceId: String,
     val sequenceNumber: Long,
     val sourceTimestamp: CameraTimestamp,
+    val crossingTimestampNs: Long? = null,
+    val confirmationSensorTimestampNs: Long? = null,
     val confirmationElapsedRealtimeNs: Long?,
     val estimatedUtcEpochMs: Long?,
     val timestampUncertaintyNs: Long?,
@@ -117,6 +119,8 @@ data class CrossingEventV2(
         require(eventId == StableCameraEventId(sessionId, sequenceNumber).value)
         require(deviceId.isNotBlank() && detector.isNotBlank() && tracking.isNotBlank() && engineVersion.isNotBlank())
         require(confirmationElapsedRealtimeNs == null || confirmationElapsedRealtimeNs >= 0)
+        require(crossingTimestampNs == null || crossingTimestampNs >= 0)
+        require(confirmationSensorTimestampNs == null || confirmationSensorTimestampNs >= 0)
         require(estimatedUtcEpochMs == null || estimatedUtcEpochMs >= 0)
         require(timestampUncertaintyNs == null || timestampUncertaintyNs >= 0)
         require(trackIdTemporary == null || trackIdTemporary > 0)

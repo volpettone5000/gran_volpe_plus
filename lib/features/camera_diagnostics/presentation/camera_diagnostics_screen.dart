@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
@@ -31,6 +32,15 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
   int _statusPollCount = 0;
   int? _lastPollStartedUs;
   int _statusPollGapTotalUs = 0;
+  bool _aiEnabled = true;
+  String _tracking = 'H';
+  CameraPoint _lineA = const CameraPoint(.15, .78);
+  CameraPoint _lineB = const CameraPoint(.85, .78);
+  int _validSide = 1;
+  int? _dragHandle;
+  Offset? _dragOrigin;
+  CameraPoint? _lineAAtDrag;
+  CameraPoint? _lineBAtDrag;
 
   @override
   void initState() {
@@ -38,6 +48,10 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
     _engine = widget.engine ?? MethodChannelCameraEngine();
     _subscription = _engine.events.listen(
       (event) {
+        if (event is CameraCrossingEvent &&
+            _status?.telemetry['sessionId'] != event.sessionId) {
+          return;
+        }
         _session.ingest(event);
         if (mounted) setState(() {});
       },
@@ -73,11 +87,27 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
         _engine.getStatus(),
       ]);
       if (!mounted) return;
+      final telemetry =
+          (values[3] as CameraEngineStatus?)?.telemetry ??
+          const <String, Object?>{};
+      CameraPoint readPoint(Object? value, CameraPoint fallback) {
+        if (value is! Map) return fallback;
+        return CameraPoint(
+          (value['x'] as num?)?.toDouble() ?? fallback.x,
+          (value['y'] as num?)?.toDouble() ?? fallback.y,
+        );
+      }
+
       setState(() {
         _supported = values[0] == true;
         _capabilities = values[1] as CameraCapabilities?;
         _info = values[2] as CameraEngineInfo?;
         _status = values[3] as CameraEngineStatus?;
+        _aiEnabled = telemetry['aiEnabled'] as bool? ?? _aiEnabled;
+        _tracking = telemetry['aiTracking'] as String? ?? _tracking;
+        _lineA = readPoint(telemetry['lineA'], _lineA);
+        _lineB = readPoint(telemetry['lineB'], _lineB);
+        _validSide = telemetry['validSide'] as int? ?? _validSide;
         _error = null;
       });
     } catch (error) {
@@ -119,6 +149,7 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
   Future<CameraOperationResult> _startWithConfiguration(
     CameraConfiguration config,
   ) async {
+    _session.clear();
     final configured = await _engine.configure(config);
     if (configured.status == CameraOperationStatus.error ||
         configured.status == CameraOperationStatus.invalidConfiguration) {
@@ -146,6 +177,11 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
       usePerformancePreview: const bool.fromEnvironment(
         'CAMERA_BENCHMARK_PERFORMANCE_PREVIEW',
       ),
+      aiEnabled: _aiEnabled,
+      tracking: _tracking,
+      lineA: _lineA,
+      lineB: _lineB,
+      validSide: _validSide,
     );
     return Scaffold(
       appBar: AppBar(
@@ -227,13 +263,116 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
               const SizedBox(height: 8),
               ClipRRect(
                 borderRadius: BorderRadius.circular(12),
-                child: const SizedBox(
+                child: SizedBox(
                   height: 260,
                   width: double.infinity,
-                  child: AndroidView(viewType: 'com.granvolpe.camera/preview'),
+                  child: LayoutBuilder(
+                    builder: (context, constraints) {
+                      final active =
+                          _status?.telemetry['acquisitionActive'] == true;
+                      return Stack(
+                        children: [
+                          const Positioned.fill(
+                            child: AndroidView(
+                              viewType: 'com.granvolpe.camera/preview',
+                            ),
+                          ),
+                          Positioned.fill(
+                            child: GestureDetector(
+                              onPanStart: active
+                                  ? null
+                                  : (details) => _beginLineDrag(
+                                      details.localPosition,
+                                      constraints.biggest,
+                                    ),
+                              onPanUpdate: active
+                                  ? null
+                                  : (details) => _updateLineDrag(
+                                      details.localPosition,
+                                      constraints.biggest,
+                                    ),
+                              onPanEnd: active
+                                  ? null
+                                  : (_) => setState(() {
+                                      _dragHandle = null;
+                                      _dragOrigin = null;
+                                    }),
+                              child: CustomPaint(
+                                painter: _FinishLinePainter(
+                                  _lineA,
+                                  _lineB,
+                                  _validSide,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      );
+                    },
+                  ),
                 ),
               ),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  FilterChip(
+                    label: const Text('AI ON'),
+                    selected: _aiEnabled,
+                    onSelected: _status?.telemetry['acquisitionActive'] == true
+                        ? null
+                        : (value) => setState(() => _aiEnabled = value),
+                  ),
+                  DropdownButton<String>(
+                    value: _tracking,
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'STANDARD',
+                        child: Text('STANDARD'),
+                      ),
+                      DropdownMenuItem(value: 'H', child: Text('H')),
+                    ],
+                    onChanged: _status?.telemetry['acquisitionActive'] == true
+                        ? null
+                        : (value) => setState(() => _tracking = value ?? 'H'),
+                  ),
+                  OutlinedButton(
+                    onPressed: _status?.telemetry['acquisitionActive'] == true
+                        ? null
+                        : () => setState(() => _validSide = -_validSide),
+                    child: const Text('INVERTI'),
+                  ),
+                  OutlinedButton(
+                    onPressed: _status?.telemetry['acquisitionActive'] == true
+                        ? null
+                        : () => setState(() {
+                            _lineA = const CameraPoint(.15, .78);
+                            _lineB = const CameraPoint(.85, .78);
+                            _validSide = 1;
+                          }),
+                    child: const Text('RIPRISTINA'),
+                  ),
+                ],
+              ),
               _section('Acquisizione reale', [
+                _row('AI · EfficientDet Lite0 INT8', _aiEnabled ? 'ON' : 'OFF'),
+                _row('Scheduler / richieste', 'latest-frame C · 15/s'),
+                _row(
+                  'Inference/s · latency mean/P50/P95/P99',
+                  '${_status?.telemetry['aiInferenceFps'] ?? 0} · ${_status?.telemetry['aiLatencyMeanMs'] ?? 0} / ${_status?.telemetry['aiLatencyP50Ms'] ?? 0} / ${_status?.telemetry['aiLatencyP95Ms'] ?? 0} / ${_status?.telemetry['aiLatencyP99Ms'] ?? 0} ms',
+                ),
+                _row(
+                  'Tracce / attraversamenti / incerti',
+                  '${_status?.telemetry['aiActiveTracks'] ?? 0} / ${_status?.telemetry['aiCrossings'] ?? 0} / ${_status?.telemetry['aiUncertain'] ?? 0}',
+                ),
+                _row(
+                  'Frame AI sostituiti / salute AI',
+                  '${_status?.telemetry['aiPendingReplacements'] ?? 0} / ${_status?.telemetry['aiHealth'] ?? 'STOPPED'}',
+                ),
+                _row(
+                  'Preprocess medio / PSS / thermal status',
+                  '${_status?.telemetry['aiPreprocessMeanMs'] ?? 0} ms / ${_status?.telemetry['memoryPssKb'] ?? 0} KB / ${_status?.telemetry['thermalStatus'] ?? -1}',
+                ),
                 _row(
                   'Stato acquisizione',
                   _status?.telemetry['acquisitionActive'] == true
@@ -394,6 +533,62 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
     );
   }
 
+  void _beginLineDrag(Offset point, Size size) {
+    final a = Offset(_lineA.x * size.width, _lineA.y * size.height);
+    final b = Offset(_lineB.x * size.width, _lineB.y * size.height);
+    final da = (point - a).distance, db = (point - b).distance;
+    final segmentDistance = _distanceToSegment(point, a, b);
+    setState(() {
+      _dragHandle = da < 28
+          ? 0
+          : (db < 28 ? 1 : (segmentDistance < 24 ? 2 : null));
+      _dragOrigin = point;
+      _lineAAtDrag = _lineA;
+      _lineBAtDrag = _lineB;
+    });
+  }
+
+  void _updateLineDrag(Offset point, Size size) {
+    if (_dragHandle == null ||
+        _dragOrigin == null ||
+        _lineAAtDrag == null ||
+        _lineBAtDrag == null) {
+      return;
+    }
+    final p = CameraPoint(
+      (point.dx / size.width).clamp(0, 1),
+      (point.dy / size.height).clamp(0, 1),
+    );
+    setState(() {
+      if (_dragHandle == 0) {
+        _lineA = p;
+      } else if (_dragHandle == 1) {
+        _lineB = p;
+      } else {
+        final dx = (point.dx - _dragOrigin!.dx) / size.width;
+        final dy = (point.dy - _dragOrigin!.dy) / size.height;
+        _lineA = CameraPoint(
+          (_lineAAtDrag!.x + dx).clamp(0, 1),
+          (_lineAAtDrag!.y + dy).clamp(0, 1),
+        );
+        _lineB = CameraPoint(
+          (_lineBAtDrag!.x + dx).clamp(0, 1),
+          (_lineBAtDrag!.y + dy).clamp(0, 1),
+        );
+      }
+    });
+  }
+
+  double _distanceToSegment(Offset p, Offset a, Offset b) {
+    final ab = b - a;
+    final t =
+        (((p - a).dx * ab.dx + (p - a).dy * ab.dy) /
+                (ab.dx * ab.dx + ab.dy * ab.dy))
+            .clamp(0, 1)
+            .toDouble();
+    return (p - (a + ab * t)).distance;
+  }
+
   Widget _crossingCard(CameraCrossingEvent event) => Card(
     child: Padding(
       padding: const EdgeInsets.all(12),
@@ -406,6 +601,14 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
           ),
           _row('Clock domain', event.clockDomain),
           _row('Timestamp sorgente (ns)', event.sourceTimestampNs.toString()),
+          _row(
+            'Istante attraversamento sensore (ns)',
+            event.crossingTimestampNs?.toString() ?? 'n/d',
+          ),
+          _row(
+            'Istante conferma sensore (ns)',
+            event.confirmationSensorTimestampNs?.toString() ?? 'n/d',
+          ),
           _row(
             'UTC stimato',
             event.estimatedUtcEpochMs?.toString() ?? 'non convertito',
@@ -448,4 +651,66 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
       ],
     ),
   );
+}
+
+class _FinishLinePainter extends CustomPainter {
+  const _FinishLinePainter(this.a, this.b, this.validSide);
+  final CameraPoint a, b;
+  final int validSide;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    final p1 = Offset(a.x * size.width, a.y * size.height);
+    final p2 = Offset(b.x * size.width, b.y * size.height);
+    final paint = Paint()
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 4
+      ..color = const Color(0xff00e5ff);
+    canvas.drawLine(p1, p2, paint);
+    for (final p in [p1, p2]) {
+      canvas.drawCircle(
+        p,
+        14,
+        Paint()..color = Colors.black.withValues(alpha: .75),
+      );
+      canvas.drawCircle(p, 10, Paint()..color = Colors.amber);
+    }
+    final center = Offset((p1.dx + p2.dx) / 2, (p1.dy + p2.dy) / 2);
+    final dx = p2.dx - p1.dx, dy = p2.dy - p1.dy;
+    final norm = math.sqrt(dx * dx + dy * dy);
+    if (norm > 0) {
+      final nx = -dy / norm * validSide, ny = dx / norm * validSide;
+      final tip = center + Offset(nx * 28, ny * 28);
+      final base = center - Offset(nx * 7, ny * 7);
+      final path = Path()
+        ..moveTo(tip.dx, tip.dy)
+        ..lineTo(base.dx - dy / norm * 9, base.dy + dx / norm * 9)
+        ..lineTo(base.dx + dy / norm * 9, base.dy - dx / norm * 9)
+        ..close();
+      canvas.drawPath(path, Paint()..color = Colors.greenAccent);
+      final text = TextPainter(
+        text: TextSpan(
+          text: validSide > 0
+              ? 'PROVENIENZA  →  ARRIVO'
+              : 'ARRIVO  ←  PROVENIENZA',
+          style: const TextStyle(
+            color: Colors.white,
+            fontSize: 11,
+            fontWeight: FontWeight.bold,
+            shadows: [Shadow(color: Colors.black, blurRadius: 4)],
+          ),
+        ),
+        textDirection: TextDirection.ltr,
+      )..layout(maxWidth: size.width);
+      text.paint(canvas, Offset(8, 8));
+    }
+  }
+
+  @override
+  bool shouldRepaint(_FinishLinePainter old) =>
+      old.a.x != a.x ||
+      old.a.y != a.y ||
+      old.b.x != b.x ||
+      old.b.y != b.y ||
+      old.validSide != validSide;
 }

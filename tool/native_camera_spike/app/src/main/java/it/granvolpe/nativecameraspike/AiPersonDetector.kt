@@ -3,9 +3,6 @@ package it.granvolpe.nativecameraspike
 import android.content.Context
 import android.graphics.Bitmap
 import org.tensorflow.lite.Interpreter
-import com.google.mediapipe.framework.image.BitmapImageBuilder
-import com.google.mediapipe.tasks.core.BaseOptions
-import com.google.mediapipe.tasks.vision.objectdetector.ObjectDetector
 import java.io.FileInputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -34,7 +31,7 @@ class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -
         const val PERSON_COCO_CATEGORY_ID = PersonDetectionConstants.PERSON_COCO_CATEGORY_ID
     }
     private var interpreter: Interpreter? = null
-    private var efficientDetector:ObjectDetector?=null
+    private var efficientDetector:EfficientDetLite0Engine?=null
     private val worker = Executors.newSingleThreadExecutor { r -> Thread(r, "granvolpe-ai-cpu") }
     private val busy = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
@@ -79,9 +76,7 @@ class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -
 
     init {
         if(detectorModel==AiDetectorModel.EFFICIENTDET_LITE0_INT8) {
-            val options=ObjectDetector.ObjectDetectorOptions.builder().setBaseOptions(BaseOptions.builder().setModelAssetPath(EFFICIENTDET_ASSET).build())
-                .setScoreThreshold(.20f).setMaxResults(30).build()
-            efficientDetector=ObjectDetector.createFromOptions(context,options)
+            efficientDetector=EfficientDetLite0Engine(context)
             android.util.Log.i("GranVolpeAI","MODEL_READY asset=$EFFICIENTDET_ASSET bytes=${afdLength(context,EFFICIENTDET_ASSET)} backend=MediaPipe Tasks CPU input=320x320 uint8 person=categoryName")
         } else {
             val afd = context.assets.openFd(MODEL_ASSET)
@@ -318,17 +313,15 @@ class AiPersonDetector(context: Context, private val onResult: (AiFrameResult) -
             val colors=IntArray(inputSize*inputSize)
             for(i in colors.indices){val q=i*3;colors[i]=android.graphics.Color.rgb(bytes[q].toInt() and 255,bytes[q+1].toInt() and 255,bytes[q+2].toInt() and 255)}
             val bitmap=Bitmap.createBitmap(colors,inputSize,inputSize,Bitmap.Config.ARGB_8888)
-            val result=efficientDetector?.detect(BitmapImageBuilder(bitmap).build()) ?: error("EfficientDet Task non inizializzato")
+            val result=efficientDetector?.detect(bitmap) ?: error("EfficientDet Task non inizializzato")
             modelMs=(android.os.SystemClock.elapsedRealtimeNanos()-inferenceStart)/1e6
             if(trace)pipelineTrace.update(frameId,traceSessionId){it.copy(modelEndNs=android.os.SystemClock.elapsedRealtimeNanos(),modelMs=modelMs)}
             postStart=android.os.SystemClock.elapsedRealtimeNanos()
-            rawCount=result.detections().size
-            for(detection in result.detections()) {
-                val person=detection.categories().firstOrNull { it.categoryName().equals("person",true) } ?: continue
-                val rect=detection.boundingBox()
-                val l=((rect.left-padX)/drawW).coerceIn(0f,1f);val r=((rect.right-padX)/drawW).coerceIn(0f,1f)
-                val t=((rect.top-padY)/drawH).coerceIn(0f,1f);val b=((rect.bottom-padY)/drawH).coerceIn(0f,1f)
-                if(r>l&&b>t)out+=AiPersonDetection(NormalizedZone(l,t,r,b),person.score(),PERSON_COCO_CATEGORY_ID)
+            rawCount=result.size
+            for(detection in result) {
+                val l=((detection.left-padX)/drawW).coerceIn(0f,1f);val r=((detection.right-padX)/drawW).coerceIn(0f,1f)
+                val t=((detection.top-padY)/drawH).coerceIn(0f,1f);val b=((detection.bottom-padY)/drawH).coerceIn(0f,1f)
+                if(r>l&&b>t)out+=AiPersonDetection(NormalizedZone(l,t,r,b),detection.confidence,PERSON_COCO_CATEGORY_ID)
             }
             bitmap.recycle()
         } else {

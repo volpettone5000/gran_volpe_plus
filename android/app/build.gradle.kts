@@ -8,6 +8,7 @@ android {
     namespace = "com.example.gran_volpe_plus"
     compileSdk = 37
     ndkVersion = flutter.ndkVersion
+    androidResources { noCompress += "tflite" }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

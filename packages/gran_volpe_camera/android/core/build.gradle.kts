@@ -20,5 +20,6 @@ kotlin {
 }
 
 dependencies {
+    implementation("com.google.mediapipe:tasks-vision:1.5.0")
     testImplementation("junit:junit:4.13.2")
 }

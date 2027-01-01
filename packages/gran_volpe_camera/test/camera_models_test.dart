@@ -13,6 +13,8 @@ void main() {
       'deviceId': 'redmi-camera',
       'sequenceNumber': '3',
       'sourceTimestampNs': '9223372036854775000',
+      'crossingTimestampNs': '9223372036854775111',
+      'confirmationSensorTimestampNs': '9223372036854775222',
       'clockDomain': 'ANDROID_SENSOR_UNKNOWN',
       'confirmationElapsedRealtimeNs': '9223372036854775001',
       'estimatedUtcEpochMs': null,
@@ -33,6 +35,8 @@ void main() {
     }) as CameraCrossingEvent;
 
     expect(event.sourceTimestampNs, BigInt.parse('9223372036854775000'));
+    expect(event.crossingTimestampNs, BigInt.parse('9223372036854775111'));
+    expect(event.confirmationSensorTimestampNs, BigInt.parse('9223372036854775222'));
     expect(event.estimatedUtcEpochMs, isNull);
     expect(event.clockDomain, 'ANDROID_SENSOR_UNKNOWN');
   });
@@ -93,6 +97,16 @@ void main() {
 
     expect(session.crossings, hasLength(1));
     expect(session.crossings.single.photoReferences, hasLength(1));
+  });
+
+  test('consecutive diagnostic sessions clear prior crossing and photo state', () {
+    final session = CameraSession();
+    session.ingest(CameraEvent.fromWire(_crossingWire()));
+    expect(session.crossings, hasLength(1));
+    session.clear();
+    expect(session.crossings, isEmpty);
+    session.ingest(CameraEvent.fromWire({..._crossingWire(), 'eventId': 'next:1', 'sessionId': 'next'}));
+    expect(session.crossings.single.sessionId, 'next');
   });
 
   test('simulated source is explicit and never starts a camera', () async {

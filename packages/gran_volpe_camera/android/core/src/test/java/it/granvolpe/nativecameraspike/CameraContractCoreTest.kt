@@ -35,6 +35,8 @@ class CameraContractCoreTest {
             deviceId = "android-local",
             sequenceNumber = 1,
             sourceTimestamp = CameraTimestamp(9_000_000L, NativeTimestampDomain.ANDROID_SENSOR_UNKNOWN),
+            crossingTimestampNs = 9_050_000L,
+            confirmationSensorTimestampNs = 9_100_000L,
             confirmationElapsedRealtimeNs = 9_100_000L,
             estimatedUtcEpochMs = null,
             timestampUncertaintyNs = null,
@@ -55,5 +57,7 @@ class CameraContractCoreTest {
         )
         assertNull(event.estimatedUtcEpochMs)
         assertEquals("9000000", event.sourceTimestamp.toWireValue())
+        assertEquals(9_050_000L, event.crossingTimestampNs)
+        assertEquals(9_100_000L, event.confirmationSensorTimestampNs)
     }
 }

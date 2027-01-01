@@ -125,6 +125,8 @@ class CameraConfiguration {
     this.usePerformancePreview = false,
     this.detector = 'EfficientDet-Lite0 INT8',
     this.tracking = 'H',
+    this.aiEnabled = true,
+    this.inferenceFps = 15,
     this.lineA = const CameraPoint(.15, .78),
     this.lineB = const CameraPoint(.85, .78),
     this.validSide = 1,
@@ -138,6 +140,8 @@ class CameraConfiguration {
   final bool usePerformancePreview;
   final String detector;
   final String tracking;
+  final bool aiEnabled;
+  final int inferenceFps;
   final CameraPoint lineA;
   final CameraPoint lineB;
   final int validSide;
@@ -151,6 +155,8 @@ class CameraConfiguration {
     'usePerformancePreview': usePerformancePreview,
     'detector': detector,
     'tracking': tracking,
+    'aiEnabled': aiEnabled,
+    'inferenceFps': inferenceFps,
     'lineA': lineA.toWireMap(),
     'lineB': lineB.toWireMap(),
     'validSide': validSide,
@@ -203,6 +209,8 @@ class CameraCrossingEvent extends CameraEvent {
     required this.deviceId,
     required this.sequenceNumber,
     required this.sourceTimestampNs,
+    this.crossingTimestampNs,
+    this.confirmationSensorTimestampNs,
     required this.clockDomain,
     required this.confirmationElapsedRealtimeNs,
     required this.estimatedUtcEpochMs,
@@ -227,6 +235,8 @@ class CameraCrossingEvent extends CameraEvent {
   final String deviceId;
   final BigInt sequenceNumber;
   final BigInt sourceTimestampNs;
+  final BigInt? crossingTimestampNs;
+  final BigInt? confirmationSensorTimestampNs;
   final String clockDomain;
   final BigInt? confirmationElapsedRealtimeNs;
   final BigInt? estimatedUtcEpochMs;
@@ -254,6 +264,8 @@ class CameraCrossingEvent extends CameraEvent {
         deviceId: deviceId,
         sequenceNumber: sequenceNumber,
         sourceTimestampNs: sourceTimestampNs,
+        crossingTimestampNs: crossingTimestampNs,
+        confirmationSensorTimestampNs: confirmationSensorTimestampNs,
         clockDomain: clockDomain,
         confirmationElapsedRealtimeNs: confirmationElapsedRealtimeNs,
         estimatedUtcEpochMs: estimatedUtcEpochMs,
@@ -286,6 +298,10 @@ class CameraCrossingEvent extends CameraEvent {
       deviceId: _string(map['deviceId']),
       sequenceNumber: _bigInt(map['sequenceNumber'])!,
       sourceTimestampNs: _bigInt(map['sourceTimestampNs'])!,
+      crossingTimestampNs: _bigInt(map['crossingTimestampNs']),
+      confirmationSensorTimestampNs: _bigInt(
+        map['confirmationSensorTimestampNs'],
+      ),
       clockDomain: _string(map['clockDomain']),
       confirmationElapsedRealtimeNs: _bigInt(
         map['confirmationElapsedRealtimeNs'],
@@ -446,6 +462,12 @@ class CameraSession {
     _crossings.values.toList()
       ..sort((a, b) => a.sequenceNumber.compareTo(b.sequenceNumber)),
   );
+
+  void clear() {
+    _crossings.clear();
+    _photosWaitingForCrossing.clear();
+    _photosByEvent.clear();
+  }
 
   void ingest(CameraEvent event) {
     if (event is CameraCrossingEvent) {
