@@ -106,7 +106,10 @@ class GranVolpePlusApp extends StatelessWidget {
                   ),
                 );
               },
-        onOpenCameraDiagnostics: kDebugMode
+        onOpenCameraDiagnostics:
+            kDebugMode ||
+                (kProfileMode &&
+                    const bool.fromEnvironment('CAMERA_DIAGNOSTICS_PROFILE'))
             ? (context) => Navigator.of(context).push(
                 MaterialPageRoute<void>(
                   builder: (_) => const CameraDiagnosticsScreen(),

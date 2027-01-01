@@ -6,13 +6,22 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.pm.PackageManager.PERMISSION_GRANTED
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
 import android.view.View
 import android.widget.FrameLayout
 import android.os.Build
 import android.os.SystemClock
+import android.util.Range
 import androidx.camera.core.CameraSelector
+import androidx.camera.core.AspectRatio
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.Preview
+import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
 import androidx.camera.core.resolutionselector.ResolutionSelector
 import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
@@ -45,6 +54,37 @@ import it.granvolpe.nativecameraspike.NativeTimestampDomain
 import it.granvolpe.nativecameraspike.NormalizedCrossingPoint
 import it.granvolpe.nativecameraspike.StableCameraEventId
 import java.util.UUID
+import org.json.JSONObject
+
+private class FixedSampleWindow(private val capacity: Int = 16_384) {
+    private val values = LongArray(capacity)
+    private var size = 0
+    private var cursor = 0
+    private var total = 0L
+
+    @Synchronized fun reset() { size = 0; cursor = 0; total = 0L }
+
+    @Synchronized fun add(value: Long) {
+        if (value < 0L) return
+        values[cursor] = value
+        cursor = (cursor + 1) % capacity
+        if (size < capacity) size++
+        total++
+    }
+
+    @Synchronized fun summaryMs(): Map<String, Any> {
+        if (size == 0) return mapOf("count" to total, "sampleCount" to 0, "meanMs" to 0.0,
+            "p50Ms" to 0.0, "p95Ms" to 0.0, "p99Ms" to 0.0, "minMs" to 0.0, "maxMs" to 0.0)
+        val sorted = values.copyOf(size)
+        sorted.sort()
+        val mean = sorted.fold(0.0) { sum, value -> sum + value.toDouble() } / size / 1e6
+        fun percentile(p: Double) = sorted[((size - 1) * p).toInt()].toDouble() / 1e6
+        return mapOf("count" to total, "sampleCount" to size, "windowed" to (total > size),
+            "meanMs" to mean, "p50Ms" to percentile(.50), "p95Ms" to percentile(.95),
+            "p99Ms" to percentile(.99), "minMs" to sorted.first().toDouble() / 1e6,
+            "maxMs" to sorted.last().toDouble() / 1e6)
+    }
+}
 
 /** Local bridge only. Actual CameraX lifecycle is deliberately not claimed as implemented yet. */
 class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
@@ -62,6 +102,8 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
     private var analyzerExecutor: java.util.concurrent.ExecutorService? = null
     private var sessionIdReal: String? = null
     private var startedAtNs = 0L
+    private var firstCallbackAtNs = 0L
+    private var lastCallbackAtNs = 0L
     private var lastFrameNs = 0L
     private var framesReceived = 0L
     private var framesProcessed = 0L
@@ -69,9 +111,31 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
     private var framesDiscarded = 0L
     private var analyzerErrors = 0L
     private var staleCallbacks = 0L
-    private val callbackIntervalsNs = java.util.ArrayDeque<Long>()
-    private var lastCallbackAtNs = 0L
     private var sensorTimestampNs: Long? = null
+    private var analyzerFirstTimestampNs: Long? = null
+    private var analyzerLastTimestampNs: Long? = null
+    @Volatile private var captureResultCount = 0L
+    @Volatile private var captureFirstTimestampNs: Long? = null
+    @Volatile private var captureLastTimestampNs: Long? = null
+    @Volatile private var selectedAeRange = "not observed"
+    @Volatile private var exposureTimeNs: Long? = null
+    private var requestedFps = 30
+    private var lockAeTargetFps = false
+    private var geometryEveryFrame = true
+    private var usePerformancePreview = false
+    private var selectedCameraId = "not observed"
+    private var supportedAeRanges = "not observed"
+    private var appliedAeRange = "AUTO"
+    private var stoppedAtNs = 0L
+    private var geometryProcessed = 0L
+    private var geometrySkipped = 0L
+    private val captureLock = Any()
+    private val sensorIntervals = FixedSampleWindow()
+    private val callbackIntervals = FixedSampleWindow()
+    private val analyzerDurations = FixedSampleWindow()
+    private val geometryDurations = FixedSampleWindow()
+    private val proxyHoldDurations = FixedSampleWindow()
+    private val proxyCloseDurations = FixedSampleWindow()
     private var analysisWidth = 0
     private var analysisHeight = 0
     private var measuredGeometry: Map<String, Any?> = emptyMap()
@@ -80,6 +144,12 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
     @Volatile private var previewHeightPx = 0
     @Volatile private var viewPortAspectRatio: android.util.Rational? = null
     @Volatile private var viewPortRotation: Int? = null
+    @Volatile private var previewTransformGeneration = 0L
+    private var geometryTransformGeneration = -1L
+    private var lastGeometryWidth = 0
+    private var lastGeometryHeight = 0
+    private var lastGeometryRotation = -1
+    private var lastGeometryCrop: android.graphics.Rect? = null
     private var previewStreamObserver: Observer<PreviewView.StreamState>? = null
     private var previewLayoutListener: View.OnLayoutChangeListener? = null
     private val imageTransformFactory = ImageProxyTransformFactory().apply {
@@ -133,7 +203,14 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                 "timestampDomain" to "UNKNOWN until a real CameraX session reports it",
             ))
             "initialize" -> initialize(result)
-            "configure" -> result.success(mapOf("status" to "OK", "operation" to "configure"))
+            "configure" -> {
+                val args = call.arguments as? Map<*, *> ?: emptyMap<Any, Any>()
+                requestedFps = (args["requestedFps"] as? Number)?.toInt()?.coerceIn(1, 120) ?: 30
+                lockAeTargetFps = args["lockAeTargetFps"] == true
+                geometryEveryFrame = args["geometryEveryFrame"] != false
+                usePerformancePreview = args["usePerformancePreview"] == true
+                result.success(mapOf("status" to "OK", "operation" to "configure"))
+            }
             "start" -> start(result)
             "stop" -> { stopCamera(); result.success(mapOf("status" to "OK", "operation" to "stop")) }
             "getPhotoReferences" -> result.success(emptyList<Any>())
@@ -148,8 +225,34 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                 "fps" to fps(), "framesReceived" to framesReceived, "framesProcessed" to framesProcessed,
                 "framesDiscarded" to framesDiscarded, "framesClosed" to framesClosed, "staleCallbacks" to staleCallbacks,
                 "analyzerErrors" to analyzerErrors,
-                "callbackIntervalMeanMs" to callbackIntervalMeanMs(), "callbackIntervalP95Ms" to callbackIntervalP95Ms(),
+                "callbackIntervalMeanMs" to callbackIntervals.summaryMs()["meanMs"],
+                "callbackIntervalP95Ms" to callbackIntervals.summaryMs()["p95Ms"],
                 "sensorTimestampNs" to sensorTimestampNs?.toString(), "health" to health(),
+                "performance" to performanceSnapshot(),
+                "sessionDurationMs" to sessionDurationNs() / 1e6,
+                "sensorTimestampFirstNs" to analyzerFirstTimestampNs?.toString(),
+                "sensorTimestampLastNs" to analyzerLastTimestampNs?.toString(),
+                "sensorThroughputFps" to sensorThroughputFps(),
+                "captureResultCount" to captureResultCount,
+                "captureSensorTimestampFirstNs" to captureFirstTimestampNs?.toString(),
+                "captureSensorTimestampLastNs" to captureLastTimestampNs?.toString(),
+                "captureResultThroughputFps" to captureResultThroughputFps(),
+                "sensorIntervalStats" to sensorIntervals.summaryMs(),
+                "callbackIntervalStats" to callbackIntervals.summaryMs(),
+                "analyzerDurationStats" to analyzerDurations.summaryMs(),
+                "geometryDurationStats" to geometryDurations.summaryMs(),
+                "proxyHoldStats" to proxyHoldDurations.summaryMs(),
+                "proxyCloseStats" to proxyCloseDurations.summaryMs(),
+                "geometryProcessed" to geometryProcessed,
+                "geometrySkipped" to geometrySkipped,
+                "cameraId" to selectedCameraId,
+                "requestedFps" to requestedFps,
+                "supportedAeRanges" to supportedAeRanges,
+                "appliedAeRange" to appliedAeRange,
+                "observedAeRange" to selectedAeRange,
+                "exposureTimeNs" to exposureTimeNs?.toString(),
+                "previewImplementation" to if (usePerformancePreview) "PERFORMANCE" else "COMPATIBLE",
+                "geometryEveryFrame" to geometryEveryFrame,
                 "geometry" to measuredGeometry,
             ))
             "dispose" -> { stopCamera(); result.success(mapOf("status" to "OK")) }
@@ -204,17 +307,58 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
         }
         try {
             analyzerExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
-            val selector = ResolutionSelector.Builder().setResolutionStrategy(
-                ResolutionStrategy(android.util.Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
-            ).build()
+            val selector = ResolutionSelector.Builder()
+                .setAspectRatioStrategy(
+                    AspectRatioStrategy(AspectRatio.RATIO_16_9, AspectRatioStrategy.FALLBACK_RULE_AUTO)
+                )
+                .setResolutionStrategy(
+                    ResolutionStrategy(android.util.Size(1280, 720), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                )
+                .build()
             val rotation = view.display?.rotation ?: android.view.Surface.ROTATION_0
-            val preview = Preview.Builder().setTargetRotation(rotation).setResolutionSelector(selector).build().also { it.surfaceProvider = view.surfaceProvider }
-            val analysis = ImageAnalysis.Builder().setResolutionSelector(selector)
+            view.implementationMode = if (usePerformancePreview) PreviewView.ImplementationMode.PERFORMANCE else PreviewView.ImplementationMode.COMPATIBLE
+            val cameraInfo = Camera2CameraInfo.from(provider.getCameraInfo(CameraSelector.DEFAULT_BACK_CAMERA))
+            selectedCameraId = cameraInfo.cameraId
+            val availableRanges = cameraInfo.getCameraCharacteristic(android.hardware.camera2.CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                ?: emptyArray()
+            supportedAeRanges = availableRanges.joinToString { "[${it.lower},${it.upper}]" }
+            val exactRequestedRange = if (lockAeTargetFps) {
+                availableRanges.firstOrNull { it.lower == requestedFps && it.upper == requestedFps }
+            } else null
+            appliedAeRange = exactRequestedRange?.let { "[${it.lower},${it.upper}]" } ?: "AUTO"
+            val previewBuilder = Preview.Builder().setTargetRotation(rotation).setResolutionSelector(selector)
+            val analysisBuilder = ImageAnalysis.Builder().setResolutionSelector(selector)
                 .setTargetRotation(rotation)
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST).build()
+                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+            exactRequestedRange?.let { range ->
+                Camera2Interop.Extender(previewBuilder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+                Camera2Interop.Extender(analysisBuilder).setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, range)
+            }
+            Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(session: CameraCaptureSession, request: CaptureRequest, result: TotalCaptureResult) {
+                    val sensorNs = result.get(CaptureResult.SENSOR_TIMESTAMP) ?: return
+                    synchronized(captureLock) {
+                        if (captureResultCount == 0L) captureFirstTimestampNs = sensorNs
+                        captureLastTimestampNs?.let { previous ->
+                            if (sensorNs > previous) sensorIntervals.add(sensorNs - previous)
+                        }
+                        captureLastTimestampNs = sensorNs
+                        captureResultCount++
+                        result.get(CaptureResult.CONTROL_AE_TARGET_FPS_RANGE)?.let { selectedAeRange = "[${it.lower},${it.upper}]" }
+                        exposureTimeNs = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
+                    }
+                }
+            })
+            val preview = previewBuilder.build().also { it.surfaceProvider = view.surfaceProvider }
+            val analysis = analysisBuilder.build()
             framesReceived = 0; framesProcessed = 0; framesClosed = 0; framesDiscarded = 0; staleCallbacks = 0; analyzerErrors = 0; analysisWidth = 0; analysisHeight = 0
-            synchronized(callbackIntervalsNs) { callbackIntervalsNs.clear() }
+            captureResultCount = 0L; captureFirstTimestampNs = null; captureLastTimestampNs = null; selectedAeRange = "not observed"; exposureTimeNs = null
+            sensorIntervals.reset(); callbackIntervals.reset(); analyzerDurations.reset(); geometryDurations.reset(); proxyHoldDurations.reset(); proxyCloseDurations.reset()
+            stoppedAtNs = 0L; geometryProcessed = 0L; geometrySkipped = 0L; analyzerFirstTimestampNs = null; analyzerLastTimestampNs = null
+            lastGeometryWidth = 0; lastGeometryHeight = 0; lastGeometryRotation = -1; lastGeometryCrop = null; geometryTransformGeneration = -1L
             lastCallbackAtNs = 0L
+            firstCallbackAtNs = 0L
             startedAtNs = SystemClock.elapsedRealtimeNanos(); lastFrameNs = 0L
             sessionIdReal = UUID.randomUUID().toString(); acquisitionActive = true
             host.window.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -224,11 +368,9 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                 val callbackNowNs = SystemClock.elapsedRealtimeNanos()
                 val previousCallbackNs = lastCallbackAtNs
                 if (previousCallbackNs > 0L && callbackNowNs > previousCallbackNs) {
-                    synchronized(callbackIntervalsNs) {
-                        if (callbackIntervalsNs.size >= 256) callbackIntervalsNs.removeFirst()
-                        callbackIntervalsNs.addLast(callbackNowNs - previousCallbackNs)
-                    }
+                    callbackIntervals.add(callbackNowNs - previousCallbackNs)
                 }
+                if (firstCallbackAtNs == 0L) firstCallbackAtNs = callbackNowNs
                 lastCallbackAtNs = callbackNowNs
                 framesReceived++
                 if (!acquisitionActive || sessionIdReal != analyzerSessionId) { framesDiscarded++; staleCallbacks++ }
@@ -236,11 +378,13 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                     framesProcessed++
                     analysisWidth = image.width; analysisHeight = image.height
                     sensorTimestampNs = image.imageInfo.timestamp
+                    if (analyzerFirstTimestampNs == null) analyzerFirstTimestampNs = image.imageInfo.timestamp
+                    analyzerLastTimestampNs = image.imageInfo.timestamp
                     lastFrameNs = SystemClock.elapsedRealtimeNanos()
                 }
                 try {
                     if (acquisitionActive && sessionIdReal == analyzerSessionId) {
-                        measureGeometry(image)
+                        measureGeometry(image)?.let(geometryDurations::add)
                     }
                     // The analyzer is intentionally empty beyond geometry and telemetry.
                 }
@@ -250,7 +394,17 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
                     framesDiscarded++
                     emitFailure("ANALYZER_FAILURE", error.message ?: "Errore analyzer CameraX")
                 }
-                finally { image.close(); framesClosed++ }
+                finally {
+                    val closeStartedNs = SystemClock.elapsedRealtimeNanos()
+                    try { image.close() }
+                    finally {
+                        val closedAtNs = SystemClock.elapsedRealtimeNanos()
+                        proxyCloseDurations.add(closedAtNs - closeStartedNs)
+                        proxyHoldDurations.add(closedAtNs - callbackNowNs)
+                        analyzerDurations.add(closedAtNs - callbackNowNs)
+                        framesClosed++
+                    }
+                }
             }
             view.post {
                 try {
@@ -294,6 +448,8 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
     }
 
     private fun stopCamera() {
+        val wasActive = acquisitionActive
+        if (wasActive) stoppedAtNs = SystemClock.elapsedRealtimeNanos()
         acquisitionActive = false
         previewStreamObserver?.let { observer -> previewView?.previewStreamState?.removeObserver(observer) }
         previewStreamObserver = null
@@ -305,17 +461,66 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
         activity?.window?.clearFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         lifecycleObserver?.let { observer -> (activity as? LifecycleOwner)?.lifecycle?.removeObserver(observer) }
         lifecycleObserver = null
+        if (wasActive) {
+            android.util.Log.i("GranVolpePerf", "SESSION_JSON ${JSONObject(performanceSnapshot()).toString()}")
+        }
         emitRealState("STOPPED", "Acquisizione CameraX ferma")
     }
 
-    private fun fps(): Double = if (startedAtNs == 0L) 0.0 else framesProcessed * 1e9 / (SystemClock.elapsedRealtimeNanos() - startedAtNs).coerceAtLeast(1L)
+    private fun sessionDurationNs(): Long = if (startedAtNs == 0L) 0L else
+        ((if (stoppedAtNs > 0L) stoppedAtNs else SystemClock.elapsedRealtimeNanos()) - startedAtNs).coerceAtLeast(0L)
+    private fun callbackThroughputFps(): Double = if (framesProcessed < 2 || lastCallbackAtNs <= firstCallbackAtNs) 0.0
+        else (framesProcessed - 1) * 1e9 / (lastCallbackAtNs - firstCallbackAtNs)
+    private fun sensorThroughputFps(): Double = if (analyzerFirstTimestampNs == null || analyzerLastTimestampNs == null ||
+        analyzerLastTimestampNs!! <= analyzerFirstTimestampNs!!) 0.0
+        else (framesProcessed - 1).coerceAtLeast(0) * 1e9 / (analyzerLastTimestampNs!! - analyzerFirstTimestampNs!!)
+    private fun captureResultThroughputFps(): Double = if (captureResultCount < 2 || captureFirstTimestampNs == null ||
+        captureLastTimestampNs == null || captureLastTimestampNs!! <= captureFirstTimestampNs!!) 0.0
+        else (captureResultCount - 1) * 1e9 / (captureLastTimestampNs!! - captureFirstTimestampNs!!)
+    private fun fps(): Double = callbackThroughputFps()
     private fun health(): String = when { !acquisitionActive -> "STOPPED"; lastFrameNs == 0L -> "WARMING"; SystemClock.elapsedRealtimeNanos() - lastFrameNs > 1_000_000_000L -> "STALLED"; fps() >= 24 -> "GREEN"; fps() >= 15 -> "YELLOW"; else -> "RED" }
-    private fun callbackIntervalMeanMs(): Double = synchronized(callbackIntervalsNs) {
-        if (callbackIntervalsNs.isEmpty()) 0.0 else callbackIntervalsNs.average() / 1e6
-    }
-    private fun callbackIntervalP95Ms(): Double = synchronized(callbackIntervalsNs) {
-        if (callbackIntervalsNs.isEmpty()) 0.0 else callbackIntervalsNs.sorted().let { it[((it.size - 1) * .95).toInt()] / 1e6 }
-    }
+    private fun performanceSnapshot(): Map<String, Any?> = mapOf(
+        "schemaVersion" to 1,
+        "sessionId" to sessionIdReal,
+        "startElapsedRealtimeNs" to startedAtNs,
+        "stopElapsedRealtimeNs" to stoppedAtNs,
+        "effectiveDurationMs" to sessionDurationNs() / 1e6,
+        "cameraId" to selectedCameraId,
+        "requestedResolution" to "1280x720",
+        "effectiveAnalysisResolution" to "${analysisWidth}x${analysisHeight}",
+        "previewImplementation" to if (usePerformancePreview) "PERFORMANCE" else "COMPATIBLE",
+        "backpressure" to "KEEP_ONLY_LATEST",
+        "requestedFps" to requestedFps,
+        "lockAeTargetFps" to lockAeTargetFps,
+        "supportedAeRanges" to supportedAeRanges,
+        "appliedAeRange" to appliedAeRange,
+        "observedAeRange" to selectedAeRange,
+        "exposureTimeNs" to exposureTimeNs,
+        "captureResults" to captureResultCount,
+        "captureSensorFirstNs" to captureFirstTimestampNs,
+        "captureSensorLastNs" to captureLastTimestampNs,
+        "captureSensorThroughputFps" to captureResultThroughputFps(),
+        "analyzerReceived" to framesReceived,
+        "analyzerProcessed" to framesProcessed,
+        "analyzerDiscarded" to framesDiscarded,
+        "imageProxyClosed" to framesClosed,
+        "analyzerErrors" to analyzerErrors,
+        "staleCallbacks" to staleCallbacks,
+        "sensorFirstNs" to analyzerFirstTimestampNs,
+        "sensorLastNs" to analyzerLastTimestampNs,
+        "sensorThroughputFps" to sensorThroughputFps(),
+        "callbackThroughputFps" to callbackThroughputFps(),
+        "sensorIntervals" to sensorIntervals.summaryMs(),
+        "callbackIntervals" to callbackIntervals.summaryMs(),
+        "analyzerDuration" to analyzerDurations.summaryMs(),
+        "geometryDuration" to geometryDurations.summaryMs(),
+        "proxyHold" to proxyHoldDurations.summaryMs(),
+        "proxyClose" to proxyCloseDurations.summaryMs(),
+        "geometryProcessed" to geometryProcessed,
+        "geometrySkipped" to geometrySkipped,
+        "geometryEveryFrame" to geometryEveryFrame,
+    )
+
     private fun operation(status: String, name: String, message: String? = null) = mapOf("status" to status, "operation" to name, "message" to message)
     private fun emitRealState(state: String, detail: String) {
         sink?.success(mapOf("schemaVersion" to 2, "type" to "stateChanged", "origin" to "LIVE", "state" to state, "detail" to detail))
@@ -324,19 +529,37 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
         sink?.success(mapOf("schemaVersion" to 2, "type" to "failure", "origin" to "LIVE", "code" to code, "message" to message, "recoverable" to true))
     }
     private fun updatePreviewTransform(view: PreviewView) {
+        val nextTransform = view.outputTransform
+        val previous = previewOutputTransform
+        val matrixChanged = if (previous == null || nextTransform == null) previous !== nextTransform else {
+            val before = FloatArray(9).also(previous.matrix::getValues)
+            val after = FloatArray(9).also(nextTransform.matrix::getValues)
+            !before.contentEquals(after)
+        }
+        if (previewWidthPx != view.width || previewHeightPx != view.height || matrixChanged) {
+            previewTransformGeneration++
+        }
         previewWidthPx = view.width
         previewHeightPx = view.height
-        previewOutputTransform = view.outputTransform
+        previewOutputTransform = nextTransform
     }
-    private fun measureGeometry(image: androidx.camera.core.ImageProxy) {
-        val previewOutput = previewOutputTransform ?: return
+    private fun measureGeometry(image: androidx.camera.core.ImageProxy): Long? {
+        val crop = image.cropRect
+        val rotation = image.imageInfo.rotationDegrees
+        if (!geometryEveryFrame && measuredGeometry.isNotEmpty() &&
+            geometryTransformGeneration == previewTransformGeneration && lastGeometryWidth == image.width &&
+            lastGeometryHeight == image.height && lastGeometryRotation == rotation && lastGeometryCrop == crop) {
+            geometrySkipped++
+            return null
+        }
+        val started = SystemClock.elapsedRealtimeNanos()
+        val previewOutput = previewOutputTransform ?: return null
         val imageOutput = imageTransformFactory.getOutputTransform(image)
         val previewToImage = android.graphics.Matrix()
         CoordinateTransform(previewOutput, imageOutput).transform(previewToImage)
         val previewMatrix = FloatArray(9).also(previewOutput.matrix::getValues)
         val imageMatrix = FloatArray(9).also(imageOutput.matrix::getValues)
         val previewToImageValues = FloatArray(9).also(previewToImage::getValues)
-        val crop = image.cropRect
         measuredGeometry = mapOf(
             "contract" to "NORMALIZED_PREVIEW_TO_IMAGE_V3_CAMERA_X_MEASURED",
             "previewViewWidthPx" to previewWidthPx,
@@ -344,7 +567,7 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
             "imageWidthPx" to image.width,
             "imageHeightPx" to image.height,
             "cropRectBufferPx" to listOf(crop.left, crop.top, crop.right, crop.bottom),
-            "rotationDegrees" to image.imageInfo.rotationDegrees,
+            "rotationDegrees" to rotation,
             "imageFactoryUsesCropRect" to imageTransformFactory.isUsingCropRect,
             "imageFactoryUsesRotationDegrees" to imageTransformFactory.isUsingRotationDegrees,
             "viewPortAspectRatio" to viewPortAspectRatio?.let { ratio ->
@@ -356,6 +579,13 @@ class GranVolpeCameraPlugin : FlutterPlugin, MethodChannel.MethodCallHandler,
             "previewToImageTransformMatrix" to previewToImageValues.toList(),
             "sensorTimestampNs" to image.imageInfo.timestamp.toString(),
         )
+        lastGeometryWidth = image.width
+        lastGeometryHeight = image.height
+        lastGeometryRotation = rotation
+        lastGeometryCrop = android.graphics.Rect(crop)
+        geometryTransformGeneration = previewTransformGeneration
+        geometryProcessed++
+        return (SystemClock.elapsedRealtimeNanos() - started).coerceAtLeast(0L)
     }
 
     private inner class PreviewFactory : PlatformViewFactory(StandardMessageCodec.INSTANCE) {

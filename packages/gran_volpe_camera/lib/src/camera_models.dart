@@ -120,6 +120,9 @@ class CameraConfiguration {
     this.requestedWidth = 1280,
     this.requestedHeight = 720,
     this.requestedFps = 30,
+    this.lockAeTargetFps = false,
+    this.geometryEveryFrame = true,
+    this.usePerformancePreview = false,
     this.detector = 'EfficientDet-Lite0 INT8',
     this.tracking = 'H',
     this.lineA = const CameraPoint(.15, .78),
@@ -130,6 +133,9 @@ class CameraConfiguration {
   final int requestedWidth;
   final int requestedHeight;
   final int requestedFps;
+  final bool lockAeTargetFps;
+  final bool geometryEveryFrame;
+  final bool usePerformancePreview;
   final String detector;
   final String tracking;
   final CameraPoint lineA;
@@ -140,6 +146,9 @@ class CameraConfiguration {
     'requestedWidth': requestedWidth,
     'requestedHeight': requestedHeight,
     'requestedFps': requestedFps,
+    'lockAeTargetFps': lockAeTargetFps,
+    'geometryEveryFrame': geometryEveryFrame,
+    'usePerformancePreview': usePerformancePreview,
     'detector': detector,
     'tracking': tracking,
     'lineA': lineA.toWireMap(),

@@ -26,6 +26,11 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
   bool _supported = false;
   bool _loading = false;
   Timer? _pollTimer;
+  final Stopwatch _uiClock = Stopwatch()..start();
+  final List<int> _statusRoundTripsUs = <int>[];
+  int _statusPollCount = 0;
+  int? _lastPollStartedUs;
+  int _statusPollGapTotalUs = 0;
 
   @override
   void initState() {
@@ -41,11 +46,13 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
       },
     );
     unawaited(_refresh());
-    _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (_status?.telemetry['acquisitionActive'] == true) {
-        unawaited(_refreshStatus());
-      }
-    });
+    if (!const bool.fromEnvironment('CAMERA_DIAGNOSTICS_DISABLE_DART_POLL')) {
+      _pollTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+        if (_status?.telemetry['acquisitionActive'] == true) {
+          unawaited(_refreshStatus());
+        }
+      });
+    }
   }
 
   @override
@@ -94,13 +101,52 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
   }
 
   Future<void> _refreshStatus() async {
+    final pollStartedUs = _uiClock.elapsedMicroseconds;
+    final previousPollStartedUs = _lastPollStartedUs;
+    if (previousPollStartedUs != null) {
+      _statusPollGapTotalUs += pollStartedUs - previousPollStartedUs;
+    }
+    _lastPollStartedUs = pollStartedUs;
+    final roundTrip = Stopwatch()..start();
     final value = await _engine.getStatus();
+    roundTrip.stop();
+    _statusPollCount++;
+    if (_statusRoundTripsUs.length >= 512) _statusRoundTripsUs.removeAt(0);
+    _statusRoundTripsUs.add(roundTrip.elapsedMicroseconds);
     if (mounted && value != null) setState(() => _status = value);
+  }
+
+  Future<CameraOperationResult> _startWithConfiguration(
+    CameraConfiguration config,
+  ) async {
+    final configured = await _engine.configure(config);
+    if (configured.status == CameraOperationStatus.error ||
+        configured.status == CameraOperationStatus.invalidConfiguration) {
+      return configured;
+    }
+    return _engine.start();
+  }
+
+  double _percentileMs(List<int> values, double percentile) {
+    if (values.isEmpty) return 0;
+    final sorted = List<int>.of(values)..sort();
+    return sorted[((sorted.length - 1) * percentile).floor()] / 1000;
   }
 
   @override
   Widget build(BuildContext context) {
-    final config = const CameraConfiguration();
+    final config = CameraConfiguration(
+      lockAeTargetFps: const bool.fromEnvironment(
+        'CAMERA_BENCHMARK_LOCK_AE_30',
+      ),
+      geometryEveryFrame: const bool.fromEnvironment(
+        'CAMERA_BENCHMARK_GEOMETRY_EVERY_FRAME',
+        defaultValue: true,
+      ),
+      usePerformancePreview: const bool.fromEnvironment(
+        'CAMERA_BENCHMARK_PERFORMANCE_PREVIEW',
+      ),
+    );
     return Scaffold(
       appBar: AppBar(
         title: const Text('Diagnostica CameraX'),
@@ -112,7 +158,7 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
           ),
           IconButton(
             tooltip: 'AVVIA',
-            onPressed: () => _run(_engine.start),
+            onPressed: () => _run(() => _startWithConfiguration(config)),
             icon: const Icon(Icons.play_arrow),
           ),
           IconButton(
@@ -205,8 +251,44 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
                       '0.0',
                 ),
                 _row(
-                  'Intervallo callback medio / P95 ms',
-                  '${(_status?.telemetry['callbackIntervalMeanMs'] as num?)?.toStringAsFixed(1) ?? '0.0'} / ${(_status?.telemetry['callbackIntervalP95Ms'] as num?)?.toStringAsFixed(1) ?? '0.0'}',
+                  'FPS callback / sensore',
+                  '${(_status?.telemetry['fps'] as num?)?.toStringAsFixed(2) ?? '0.00'} / ${(_status?.telemetry['performance'] as Map?)?['sensorThroughputFps']?.toStringAsFixed(2) ?? '0.00'}',
+                ),
+                _row(
+                  'Durata effettiva / CaptureResult',
+                  '${(_status?.telemetry['performance'] as Map?)?['effectiveDurationMs']?.toStringAsFixed(1) ?? '0.0'} ms / ${(_status?.telemetry['performance'] as Map?)?['captureResults'] ?? 0}',
+                ),
+                _row(
+                  'AE osservato / esposizione ns',
+                  '${(_status?.telemetry['performance'] as Map?)?['observedAeRange'] ?? 'non osservato'} / ${(_status?.telemetry['performance'] as Map?)?['exposureTimeNs'] ?? 'n/d'}',
+                ),
+                _row(
+                  'Sensore intervallo ms P50/P95/P99',
+                  '${((_status?.telemetry['performance'] as Map?)?['sensorIntervals'] as Map?)?['p50Ms']?.toStringAsFixed(2) ?? '0.00'} / ${((_status?.telemetry['performance'] as Map?)?['sensorIntervals'] as Map?)?['p95Ms']?.toStringAsFixed(2) ?? '0.00'} / ${((_status?.telemetry['performance'] as Map?)?['sensorIntervals'] as Map?)?['p99Ms']?.toStringAsFixed(2) ?? '0.00'}',
+                ),
+                _row(
+                  'Callback intervallo ms P50/P95/P99',
+                  '${((_status?.telemetry['performance'] as Map?)?['callbackIntervals'] as Map?)?['p50Ms']?.toStringAsFixed(2) ?? '0.00'} / ${((_status?.telemetry['performance'] as Map?)?['callbackIntervals'] as Map?)?['p95Ms']?.toStringAsFixed(2) ?? '0.00'} / ${((_status?.telemetry['performance'] as Map?)?['callbackIntervals'] as Map?)?['p99Ms']?.toStringAsFixed(2) ?? '0.00'}',
+                ),
+                _row(
+                  'Analyzer ms mean/P95',
+                  '${((_status?.telemetry['performance'] as Map?)?['analyzerDuration'] as Map?)?['meanMs']?.toStringAsFixed(2) ?? '0.00'} / ${((_status?.telemetry['performance'] as Map?)?['analyzerDuration'] as Map?)?['p95Ms']?.toStringAsFixed(2) ?? '0.00'}',
+                ),
+                _row(
+                  'Geometria ms mean/P95',
+                  '${((_status?.telemetry['performance'] as Map?)?['geometryDuration'] as Map?)?['meanMs']?.toStringAsFixed(2) ?? '0.00'} / ${((_status?.telemetry['performance'] as Map?)?['geometryDuration'] as Map?)?['p95Ms']?.toStringAsFixed(2) ?? '0.00'} (${(_status?.telemetry['performance'] as Map?)?['geometryProcessed'] ?? 0}/${(_status?.telemetry['performance'] as Map?)?['geometrySkipped'] ?? 0})',
+                ),
+                _row(
+                  'ImageProxy hold / close P95 ms',
+                  '${((_status?.telemetry['performance'] as Map?)?['proxyHold'] as Map?)?['p95Ms']?.toStringAsFixed(2) ?? '0.00'} / ${((_status?.telemetry['performance'] as Map?)?['proxyClose'] as Map?)?['p95Ms']?.toStringAsFixed(2) ?? '0.00'}',
+                ),
+                _row(
+                  'Kotlin→Dart RTT P95 / poll UI',
+                  '${_percentileMs(_statusRoundTripsUs, .95).toStringAsFixed(2)} ms / $_statusPollCount (${_statusPollCount > 1 ? (_statusPollGapTotalUs / (_statusPollCount - 1) / 1000).toStringAsFixed(0) : 'n/d'} ms)',
+                ),
+                _row(
+                  'CaptureResult / camera ID / preview',
+                  '${(_status?.telemetry['performance'] as Map?)?['captureResultCount'] ?? 0} / ${(_status?.telemetry['performance'] as Map?)?['cameraId'] ?? 'n/d'} / ${(_status?.telemetry['performance'] as Map?)?['previewImplementation'] ?? 'n/d'}',
                 ),
                 _row(
                   'Frame ricevuti / elaborati',
@@ -248,7 +330,9 @@ class _CameraDiagnosticsScreenState extends State<CameraDiagnosticsScreen> {
                   child: const Text('CONFIGURA'),
                 ),
                 OutlinedButton(
-                  onPressed: _loading ? null : () => _run(_engine.start),
+                  onPressed: _loading
+                      ? null
+                      : () => _run(() => _startWithConfiguration(config)),
                   child: const Text('AVVIA'),
                 ),
                 OutlinedButton(
