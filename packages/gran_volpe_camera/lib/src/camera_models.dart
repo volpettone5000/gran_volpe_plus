@@ -96,11 +96,13 @@ class CameraEngineStatus {
     required this.status,
     required this.state,
     this.detail,
+    this.telemetry = const {},
   });
 
   final CameraOperationStatus status;
   final String state;
   final String? detail;
+  final Map<String, Object?> telemetry;
 
   factory CameraEngineStatus.fromWire(Object? value) {
     final map = _map(value);
@@ -108,6 +110,7 @@ class CameraEngineStatus {
       status: _operationStatus(map['status']),
       state: _string(map['state']),
       detail: map['detail'] as String?,
+      telemetry: map.map((key, value) => MapEntry(key, value)),
     );
   }
 }

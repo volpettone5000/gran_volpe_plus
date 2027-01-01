@@ -37,18 +37,18 @@ void main() {
     },
   );
 
-  test('capability map keeps API compatibility separate from engine implementation', () async {
+  test('capability map declares CameraX analyzer separately from AI', () async {
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(
           methods,
           (call) async => {
             'apiLevel': 27,
-            'minimumCameraApi': 28,
+            'minimumCameraApi': 23,
             'cameraFeaturePresent': true,
             'platformSupported': false,
-            'engineImplementation': 'BRIDGE_ONLY',
-            'preview': 'NOT_IMPLEMENTED',
-            'liveDetection': 'NOT_IMPLEMENTED',
+            'engineImplementation': 'REAL CameraX',
+            'preview': 'REAL CameraX PlatformView',
+            'liveDetection': 'REAL ImageAnalysis; no AI',
             'photoCapture': 'NOT_IMPLEMENTED',
           },
         );
@@ -60,6 +60,24 @@ void main() {
     final capabilities = await engine.getCapabilities();
     expect(capabilities?.apiLevel, 27);
     expect(capabilities?.platformSupported, isFalse);
-    expect(capabilities?.liveDetection, 'NOT_IMPLEMENTED');
+    expect(capabilities?.liveDetection, 'REAL ImageAnalysis; no AI');
+  });
+
+  test('camera status retains real acquisition telemetry fields', () {
+    final status = CameraEngineStatus.fromWire({
+      'status': 'OK',
+      'state': 'ACQUIRING',
+      'origin': 'REAL',
+      'acquisitionActive': true,
+      'framesReceived': 12,
+      'framesClosed': 12,
+      'sensorTimestampNs': '9223372036854775000',
+      'health': 'GREEN',
+    });
+
+    expect(status.telemetry['origin'], 'REAL');
+    expect(status.telemetry['acquisitionActive'], isTrue);
+    expect(status.telemetry['framesClosed'], 12);
+    expect(status.telemetry['sensorTimestampNs'], '9223372036854775000');
   });
 }
